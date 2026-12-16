@@ -2,6 +2,8 @@ idf_component_register(
     SRCS
         "main.c"
         "board_jc1060p470c.c"
+        "audio_es8311.c"
+        "camera_ov02c10.c"
         "net_hub.c"
         "ui_sophia.c"
     INCLUDE_DIRS "."
@@ -13,6 +15,7 @@ idf_component_register(
         esp_http_client
         json
         driver
+        esp_driver_i2s
         esp_lcd
         esp_mm
         esp_timer

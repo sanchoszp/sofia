@@ -1,5 +1,6 @@
 #include "net_hub.h"
 #include "sophia_config.h"
+#include "audio_es8311.h"
 
 #include <string.h>
 #include <stdio.h>
@@ -24,13 +25,13 @@ static const char *TAG = "net_hub";
 static SemaphoreHandle_t s_state_mux = NULL;
 static sophia_state_t s_state;
 static QueueHandle_t s_action_q = NULL;
+static bool s_prev_alert = false;
 
 typedef struct {
     bool is_pet;
     char action[32];
 } hub_cmd_t;
 
-/* Simple ASCII-safe copy so LVGL built-in Montserrat never shows missing glyph boxes */
 static void copy_ascii_clean(char *dst, size_t dst_sz, const char *src, const char *fallback)
 {
     if (!src || !src[0]) {
@@ -84,20 +85,14 @@ static int json_int(const cJSON *obj, const char *key, int def_val)
 {
     if (!obj) return def_val;
     const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
-    if (cJSON_IsNumber(it)) {
-        return (int)(it->valuedouble + 0.5);
-    }
-    return def_val;
+    return cJSON_IsNumber(it) ? (int)(it->valuedouble + 0.5) : def_val;
 }
 
 static float json_float(const cJSON *obj, const char *key, float def_val)
 {
     if (!obj) return def_val;
     const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
-    if (cJSON_IsNumber(it)) {
-        return (float)it->valuedouble;
-    }
-    return def_val;
+    return cJSON_IsNumber(it) ? (float)it->valuedouble : def_val;
 }
 
 static const char *json_str(const cJSON *obj, const char *key)
@@ -168,6 +163,8 @@ static void poll_hub_once(void)
     const cJSON *weather = cJSON_GetObjectItemCaseSensitive(root, "weather");
     const cJSON *alert = cJSON_GetObjectItemCaseSensitive(root, "alert_status");
 
+    bool now_alert = false;
+
     xSemaphoreTake(s_state_mux, portMAX_DELAY);
     s_state.hub_online = true;
     s_state.last_sync_ms = esp_timer_get_time() / 1000;
@@ -201,11 +198,17 @@ static void poll_hub_once(void)
     }
 
     const cJSON *active = alert ? cJSON_GetObjectItemCaseSensitive(alert, "active") : NULL;
-    s_state.air_alert = cJSON_IsTrue(active);
+    now_alert = cJSON_IsTrue(active);
+    s_state.air_alert = now_alert;
 
     snprintf(s_state.status_note, sizeof(s_state.status_note),
-             s_state.air_alert ? "AIR RAID ALERT ACTIVE" : "Hub linked | Live sync");
+             now_alert ? "AIR RAID ALERT ACTIVE" : "Hub linked | Live sync");
     xSemaphoreGive(s_state_mux);
+
+    if (now_alert && !s_prev_alert) {
+        audio_es8311_play(SOPHIA_SFX_ALERT);
+    }
+    s_prev_alert = now_alert;
 
     cJSON_Delete(root);
 }
@@ -242,6 +245,7 @@ static void post_hub_cmd(const hub_cmd_t *cmd)
 
 static void hub_worker_task(void *arg)
 {
+    (void)arg;
     int64_t last_poll = 0;
     hub_cmd_t cmd;
 
@@ -271,10 +275,10 @@ esp_err_t net_hub_start(void)
     s_action_q = xQueueCreate(8, sizeof(hub_cmd_t));
 
     memset(&s_state, 0, sizeof(s_state));
-    s_state.energy = 75;
-    s_state.oxytocin = 65;
-    s_state.stress = 15;
-    s_state.boredom = 20;
+    s_state.energy = 78;
+    s_state.oxytocin = 70;
+    s_state.stress = 14;
+    s_state.boredom = 18;
     snprintf(s_state.routine, sizeof(s_state.routine), "standby");
     snprintf(s_state.user_location, sizeof(s_state.user_location), "home");
     snprintf(s_state.user_mood, sizeof(s_state.user_mood), "calm");
@@ -317,6 +321,14 @@ void net_hub_get_state(sophia_state_t *out)
 void net_hub_send_action(const char *action_name)
 {
     if (!s_action_q || !action_name) return;
+    if (strcmp(action_name, "coffee") == 0) {
+        xSemaphoreTake(s_state_mux, portMAX_DELAY);
+        s_state.last_coffee_ms = esp_timer_get_time() / 1000;
+        xSemaphoreGive(s_state_mux);
+        audio_es8311_play(SOPHIA_SFX_COFFEE);
+    } else if (strcmp(action_name, "soothe") == 0) {
+        audio_es8311_play(SOPHIA_SFX_SOOTHE);
+    }
     hub_cmd_t cmd = { .is_pet = false };
     snprintf(cmd.action, sizeof(cmd.action), "%s", action_name);
     xQueueSend(s_action_q, &cmd, 0);
@@ -329,6 +341,7 @@ void net_hub_send_pet(void)
     s_state.last_pet_ms = esp_timer_get_time() / 1000;
     xSemaphoreGive(s_state_mux);
 
+    audio_es8311_play(SOPHIA_SFX_PET);
     hub_cmd_t cmd = { .is_pet = true, .action = "pet" };
     xQueueSend(s_action_q, &cmd, 0);
 }

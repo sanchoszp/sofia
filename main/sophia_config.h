@@ -41,3 +41,15 @@
 /* GT911 Capacitive Touch */
 #define BOARD_TOUCH_RST_GPIO   22
 #define BOARD_TOUCH_INT_GPIO   21
+
+/* ES8311 Audio Codec + NS4150 Speaker Amplifier */
+#define BOARD_ES8311_I2C_ADDR  0x18
+#define BOARD_AUDIO_PA_GPIO    11
+#define BOARD_I2S_MCLK_GPIO    13
+#define BOARD_I2S_BCLK_GPIO    12
+#define BOARD_I2S_WS_GPIO      10
+#define BOARD_I2S_DOUT_GPIO    9
+#define BOARD_AUDIO_SAMPLE_HZ  24000
+
+/* OV02C10 2MP MIPI-CSI Camera (shared I2C bus) */
+#define BOARD_OV02C10_I2C_ADDR 0x36
