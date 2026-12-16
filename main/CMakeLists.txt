@@ -1,0 +1,19 @@
+idf_component_register(
+    SRCS
+        "main.c"
+        "board_jc1060p470c.c"
+        "net_hub.c"
+        "ui_sophia.c"
+    INCLUDE_DIRS "."
+    REQUIRES
+        nvs_flash
+        esp_wifi
+        esp_event
+        esp_netif
+        esp_http_client
+        json
+        driver
+        esp_lcd
+        esp_mm
+        esp_timer
+)

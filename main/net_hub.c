@@ -1,0 +1,341 @@
+#include "net_hub.h"
+#include "sophia_config.h"
+
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+
+#include "esp_log.h"
+#include "esp_wifi.h"
+#include "esp_event.h"
+#include "esp_netif.h"
+#include "esp_http_client.h"
+#include "esp_sntp.h"
+#include "esp_timer.h"
+#include "cJSON.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+#include "freertos/queue.h"
+
+static const char *TAG = "net_hub";
+
+static SemaphoreHandle_t s_state_mux = NULL;
+static sophia_state_t s_state;
+static QueueHandle_t s_action_q = NULL;
+
+typedef struct {
+    bool is_pet;
+    char action[32];
+} hub_cmd_t;
+
+/* Simple ASCII-safe copy so LVGL built-in Montserrat never shows missing glyph boxes */
+static void copy_ascii_clean(char *dst, size_t dst_sz, const char *src, const char *fallback)
+{
+    if (!src || !src[0]) {
+        snprintf(dst, dst_sz, "%s", fallback);
+        return;
+    }
+    size_t j = 0;
+    for (size_t i = 0; src[i] != '\0' && j + 1 < dst_sz; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c >= 0x20 && c <= 0x7E) {
+            dst[j++] = (char)c;
+        }
+    }
+    dst[j] = '\0';
+    if (j == 0) {
+        snprintf(dst, dst_sz, "%s", fallback);
+    }
+}
+
+static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
+        esp_wifi_connect();
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        xSemaphoreTake(s_state_mux, portMAX_DELAY);
+        s_state.wifi_connected = false;
+        s_state.hub_online = false;
+        snprintf(s_state.status_note, sizeof(s_state.status_note), "Wi-Fi reconnecting...");
+        xSemaphoreGive(s_state_mux);
+        esp_wifi_connect();
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        ip_event_got_ip_t *ev = (ip_event_got_ip_t *)data;
+        ESP_LOGI(TAG, "Got IP: " IPSTR, IP2STR(&ev->ip_info.ip));
+        xSemaphoreTake(s_state_mux, portMAX_DELAY);
+        s_state.wifi_connected = true;
+        snprintf(s_state.status_note, sizeof(s_state.status_note),
+                 "Wi-Fi OK (" IPSTR ")", IP2STR(&ev->ip_info.ip));
+        xSemaphoreGive(s_state_mux);
+
+        if (!esp_sntp_enabled()) {
+            setenv("TZ", SOPHIA_TZ_KYIV, 1);
+            tzset();
+            esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
+            esp_sntp_setservername(0, "pool.ntp.org");
+            esp_sntp_init();
+        }
+    }
+}
+
+static int json_int(const cJSON *obj, const char *key, int def_val)
+{
+    if (!obj) return def_val;
+    const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (cJSON_IsNumber(it)) {
+        return (int)(it->valuedouble + 0.5);
+    }
+    return def_val;
+}
+
+static float json_float(const cJSON *obj, const char *key, float def_val)
+{
+    if (!obj) return def_val;
+    const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (cJSON_IsNumber(it)) {
+        return (float)it->valuedouble;
+    }
+    return def_val;
+}
+
+static const char *json_str(const cJSON *obj, const char *key)
+{
+    if (!obj) return NULL;
+    const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
+    return cJSON_IsString(it) ? it->valuestring : NULL;
+}
+
+typedef struct {
+    char *buf;
+    size_t len;
+    size_t cap;
+} http_buf_t;
+
+static esp_err_t http_ev_handler(esp_http_client_event_t *evt)
+{
+    http_buf_t *b = (http_buf_t *)evt->user_data;
+    if (evt->event_id == HTTP_EVENT_ON_DATA && b && evt->data && evt->data_len > 0) {
+        size_t avail = (b->cap > b->len + 1) ? (b->cap - b->len - 1) : 0;
+        size_t n = ((size_t)evt->data_len < avail) ? (size_t)evt->data_len : avail;
+        if (n > 0) {
+            memcpy(b->buf + b->len, evt->data, n);
+            b->len += n;
+            b->buf[b->len] = '\0';
+        }
+    }
+    return ESP_OK;
+}
+
+static void poll_hub_once(void)
+{
+    static char resp_buf[16384];
+    http_buf_t hb = { .buf = resp_buf, .len = 0, .cap = sizeof(resp_buf) };
+    resp_buf[0] = '\0';
+
+    char url[128];
+    snprintf(url, sizeof(url), "http://%s:%d/api/status", SOPHIA_HUB_HOST, SOPHIA_HUB_PORT);
+
+    esp_http_client_config_t cfg = {
+        .url = url,
+        .timeout_ms = 2500,
+        .event_handler = http_ev_handler,
+        .user_data = &hb,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) return;
+
+    esp_err_t err = esp_http_client_perform(client);
+    int code = esp_http_client_get_status_code(client);
+    esp_http_client_cleanup(client);
+
+    if (err != ESP_OK || code != 200 || hb.len == 0) {
+        xSemaphoreTake(s_state_mux, portMAX_DELAY);
+        s_state.hub_online = false;
+        snprintf(s_state.status_note, sizeof(s_state.status_note),
+                 "Hub offline (%s:%d)", SOPHIA_HUB_HOST, SOPHIA_HUB_PORT);
+        xSemaphoreGive(s_state_mux);
+        return;
+    }
+
+    cJSON *root = cJSON_Parse(resp_buf);
+    if (!root) return;
+
+    const cJSON *lc = cJSON_GetObjectItemCaseSensitive(root, "living_core");
+    const cJSON *hormones = lc ? cJSON_GetObjectItemCaseSensitive(lc, "hormones") : NULL;
+    const cJSON *vitals = lc ? cJSON_GetObjectItemCaseSensitive(lc, "vitals") : NULL;
+    const cJSON *weather = cJSON_GetObjectItemCaseSensitive(root, "weather");
+    const cJSON *alert = cJSON_GetObjectItemCaseSensitive(root, "alert_status");
+
+    xSemaphoreTake(s_state_mux, portMAX_DELAY);
+    s_state.hub_online = true;
+    s_state.last_sync_ms = esp_timer_get_time() / 1000;
+
+    s_state.energy   = json_int(lc, "energy", s_state.energy);
+    s_state.stress   = json_int(lc, "stress", s_state.stress);
+    s_state.boredom  = json_int(lc, "boredom", s_state.boredom);
+    s_state.oxytocin = json_int(hormones, "oxytocin", s_state.oxytocin);
+    s_state.cortisol = json_int(hormones, "cortisol", s_state.cortisol);
+
+    copy_ascii_clean(s_state.routine, sizeof(s_state.routine),
+                     json_str(lc, "current_routine"), "active");
+    copy_ascii_clean(s_state.user_location, sizeof(s_state.user_location),
+                     json_str(lc, "user_location"), "home");
+    copy_ascii_clean(s_state.user_mood, sizeof(s_state.user_mood),
+                     json_str(lc, "user_mood"), "calm");
+
+    if (vitals) {
+        s_state.heart_rate  = json_int(vitals, "heart_rate", 0);
+        s_state.spo2        = json_int(vitals, "spo2", 0);
+        s_state.steps       = json_int(vitals, "steps", 0);
+        s_state.sleep_hours = json_float(vitals, "sleep_hours", 0.0f);
+    }
+
+    if (weather) {
+        int tc = json_int(weather, "temp_c", 0);
+        const char *cond = json_str(weather, "cond");
+        char cond_clean[32];
+        copy_ascii_clean(cond_clean, sizeof(cond_clean), cond, "Zaporizhzhia");
+        snprintf(s_state.weather_line, sizeof(s_state.weather_line), "%+d C | %s", tc, cond_clean);
+    }
+
+    const cJSON *active = alert ? cJSON_GetObjectItemCaseSensitive(alert, "active") : NULL;
+    s_state.air_alert = cJSON_IsTrue(active);
+
+    snprintf(s_state.status_note, sizeof(s_state.status_note),
+             s_state.air_alert ? "AIR RAID ALERT ACTIVE" : "Hub linked | Live sync");
+    xSemaphoreGive(s_state_mux);
+
+    cJSON_Delete(root);
+}
+
+static void post_hub_cmd(const hub_cmd_t *cmd)
+{
+    char url[128];
+    char body[96];
+
+    if (cmd->is_pet) {
+        snprintf(url, sizeof(url), "http://%s:%d/api/pet/interact", SOPHIA_HUB_HOST, SOPHIA_HUB_PORT);
+        snprintf(body, sizeof(body), "{\"type\":\"pet\",\"source\":\"esp32p4\"}");
+    } else {
+        snprintf(url, sizeof(url), "http://%s:%d/api/living_core/action", SOPHIA_HUB_HOST, SOPHIA_HUB_PORT);
+        snprintf(body, sizeof(body), "{\"action\":\"%s\"}", cmd->action);
+    }
+
+    esp_http_client_config_t cfg = {
+        .url = url,
+        .method = HTTP_METHOD_POST,
+        .timeout_ms = 2500,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) return;
+
+    esp_http_client_set_header(client, "Content-Type", "application/json");
+    esp_http_client_set_post_field(client, body, (int)strlen(body));
+    esp_err_t err = esp_http_client_perform(client);
+    int code = esp_http_client_get_status_code(client);
+    esp_http_client_cleanup(client);
+
+    ESP_LOGI(TAG, "POST %s -> err=%d code=%d", url, (int)err, code);
+}
+
+static void hub_worker_task(void *arg)
+{
+    int64_t last_poll = 0;
+    hub_cmd_t cmd;
+
+    while (1) {
+        if (xQueueReceive(s_action_q, &cmd, pdMS_TO_TICKS(250)) == pdTRUE) {
+            if (cmd.action[0] != '\0' || cmd.is_pet) {
+                post_hub_cmd(&cmd);
+            }
+            if (s_state.wifi_connected) {
+                poll_hub_once();
+                last_poll = esp_timer_get_time() / 1000;
+            }
+            continue;
+        }
+
+        int64_t now = esp_timer_get_time() / 1000;
+        if (s_state.wifi_connected && (now - last_poll >= SOPHIA_POLL_MS)) {
+            poll_hub_once();
+            last_poll = now;
+        }
+    }
+}
+
+esp_err_t net_hub_start(void)
+{
+    s_state_mux = xSemaphoreCreateMutex();
+    s_action_q = xQueueCreate(8, sizeof(hub_cmd_t));
+
+    memset(&s_state, 0, sizeof(s_state));
+    s_state.energy = 75;
+    s_state.oxytocin = 65;
+    s_state.stress = 15;
+    s_state.boredom = 20;
+    snprintf(s_state.routine, sizeof(s_state.routine), "standby");
+    snprintf(s_state.user_location, sizeof(s_state.user_location), "home");
+    snprintf(s_state.user_mood, sizeof(s_state.user_mood), "calm");
+    snprintf(s_state.weather_line, sizeof(s_state.weather_line), "-- C | Zaporizhzhia");
+    snprintf(s_state.status_note, sizeof(s_state.status_note), "Connecting Wi-Fi...");
+
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    esp_netif_create_default_wifi_sta();
+
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(
+        WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(
+        IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL, NULL));
+
+    wifi_config_t wifi_cfg = {0};
+    snprintf((char *)wifi_cfg.sta.ssid, sizeof(wifi_cfg.sta.ssid), "%s", SOPHIA_WIFI_SSID);
+    snprintf((char *)wifi_cfg.sta.password, sizeof(wifi_cfg.sta.password), "%s", SOPHIA_WIFI_PASS);
+    wifi_cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg));
+    ESP_ERROR_CHECK(esp_wifi_start());
+
+    xTaskCreatePinnedToCore(hub_worker_task, "hub_worker", 8192, NULL, 4, NULL, 1);
+    return ESP_OK;
+}
+
+void net_hub_get_state(sophia_state_t *out)
+{
+    if (!out || !s_state_mux) return;
+    xSemaphoreTake(s_state_mux, portMAX_DELAY);
+    *out = s_state;
+    xSemaphoreGive(s_state_mux);
+}
+
+void net_hub_send_action(const char *action_name)
+{
+    if (!s_action_q || !action_name) return;
+    hub_cmd_t cmd = { .is_pet = false };
+    snprintf(cmd.action, sizeof(cmd.action), "%s", action_name);
+    xQueueSend(s_action_q, &cmd, 0);
+}
+
+void net_hub_send_pet(void)
+{
+    if (!s_action_q) return;
+    xSemaphoreTake(s_state_mux, portMAX_DELAY);
+    s_state.last_pet_ms = esp_timer_get_time() / 1000;
+    xSemaphoreGive(s_state_mux);
+
+    hub_cmd_t cmd = { .is_pet = true, .action = "pet" };
+    xQueueSend(s_action_q, &cmd, 0);
+}
+
+void net_hub_trigger_poll(void)
+{
+    if (!s_action_q) return;
+    hub_cmd_t cmd = { .is_pet = false, .action = "" };
+    xQueueSend(s_action_q, &cmd, 0);
+}
