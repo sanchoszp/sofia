@@ -44,32 +44,35 @@ jobs:
           path = "main/sophia_config.h"
           with open(path, "r", encoding="utf-8") as f:
               txt = f.read()
-          def repl_str(macro, val):
-              nonlocal txt
-              if val:
-                  esc = val.replace("\\", "\\\\").replace('"', '\\"')
-                  txt = re.sub(rf'(#define\s+{macro}\s+)"[^"]*"', rf'\1"{esc}"', txt)
-          def repl_int(macro, val):
-              nonlocal txt
-              if val and val.isdigit():
-                  txt = re.sub(rf'(#define\s+{macro}\s+)\d+', rf'\1{val}', txt)
-          repl_str("SOPHIA_WIFI_SSID", os.environ.get("IN_SSID", ""))
-          repl_str("SOPHIA_WIFI_PASS", os.environ.get("IN_PASS", ""))
-          repl_str("SOPHIA_HUB_HOST",  os.environ.get("IN_HOST", ""))
-          repl_int("SOPHIA_HUB_PORT",  os.environ.get("IN_PORT", ""))
+          def repl_str(src, macro, val):
+              if not val:
+                  return src
+              esc = val.replace("\\", "\\\\").replace('"', '\\"')
+              return re.sub(rf'(#define\s+{macro}\s+)"[^"]*"', lambda m: f'{m.group(1)}"{esc}"', src)
+          def repl_int(src, macro, val):
+              if not val or not val.isdigit():
+                  return src
+              return re.sub(rf'(#define\s+{macro}\s+)\d+', lambda m: f'{m.group(1)}{val}', src)
+          txt = repl_str(txt, "SOPHIA_WIFI_SSID", os.environ.get("IN_SSID", ""))
+          txt = repl_str(txt, "SOPHIA_WIFI_PASS", os.environ.get("IN_PASS", ""))
+          txt = repl_str(txt, "SOPHIA_HUB_HOST",  os.environ.get("IN_HOST", ""))
+          txt = repl_int(txt, "SOPHIA_HUB_PORT",  os.environ.get("IN_PORT", ""))
           with open(path, "w", encoding="utf-8") as f:
               f.write(txt)
+          print("Config updated successfully.")
           PY
 
       - name: Build ESP32-P4 rev v3.x firmware
         shell: bash
         run: |
+          source /opt/esp/idf/export.sh
           idf.py set-target esp32p4
           idf.py build
 
       - name: Create single merged binary (flash at 0x0)
         shell: bash
         run: |
+          source /opt/esp/idf/export.sh
           cd build
           esptool.py --chip esp32p4 merge_bin -o ../sophia-p4-v3-merged.bin @flash_args
           ls -lh ../sophia-p4-v3-merged.bin
