@@ -16,6 +16,69 @@
 static const char *TAG = "board_p4v3";
 static i2c_master_bus_handle_t s_i2c_bus = NULL;
 
+/* Verified JD9165 "New Panel" (2026 V2/V3) init sequence for Guition JC1060P470C-I-W-Y */
+static const jd9165_lcd_init_cmd_t s_jd9165_v3_init_cmds[] = {
+    {0x30, (uint8_t[]){0x00}, 1, 0},
+    {0xF7, (uint8_t[]){0x49, 0x61, 0x02, 0x00}, 4, 0},
+    {0x30, (uint8_t[]){0x01}, 1, 0},
+    {0x04, (uint8_t[]){0x0C}, 1, 0},
+    {0x05, (uint8_t[]){0x08}, 1, 0},
+    {0x0B, (uint8_t[]){0x11}, 1, 0},
+    {0x20, (uint8_t[]){0x04}, 1, 0},
+    {0x1F, (uint8_t[]){0x05}, 1, 0},
+    {0x23, (uint8_t[]){0x38}, 1, 0},
+    {0x28, (uint8_t[]){0x18}, 1, 0},
+    {0x29, (uint8_t[]){0x29}, 1, 0},
+    {0x2A, (uint8_t[]){0x01}, 1, 0},
+    {0x2B, (uint8_t[]){0x29}, 1, 0},
+    {0x2C, (uint8_t[]){0x01}, 1, 0},
+    {0x30, (uint8_t[]){0x02}, 1, 0},
+    {0x00, (uint8_t[]){0x05}, 1, 0},
+    {0x01, (uint8_t[]){0x22}, 1, 0},
+    {0x02, (uint8_t[]){0x08}, 1, 0},
+    {0x03, (uint8_t[]){0x12}, 1, 0},
+    {0x04, (uint8_t[]){0x16}, 1, 0},
+    {0x05, (uint8_t[]){0x64}, 1, 0},
+    {0x06, (uint8_t[]){0x00}, 1, 0},
+    {0x07, (uint8_t[]){0x00}, 1, 0},
+    {0x08, (uint8_t[]){0x78}, 1, 0},
+    {0x09, (uint8_t[]){0x00}, 1, 0},
+    {0x0A, (uint8_t[]){0x04}, 1, 0},
+    {0x0B, (uint8_t[]){0x16, 0x17, 0x0B, 0x0D, 0x0D, 0x0D, 0x11, 0x10, 0x07, 0x07, 0x09}, 11, 0},
+    {0x0C, (uint8_t[]){0x09, 0x1E, 0x1E, 0x1C, 0x1C, 0x0D, 0x0D, 0x0D, 0x0D, 0x0D, 0x0D}, 11, 0},
+    {0x0D, (uint8_t[]){0x0A, 0x05, 0x0B, 0x0D, 0x0D, 0x0D, 0x11, 0x10, 0x06, 0x06, 0x08}, 11, 0},
+    {0x0E, (uint8_t[]){0x08, 0x1F, 0x1F, 0x1D, 0x1D, 0x0D, 0x0D, 0x0D, 0x0D, 0x0D, 0x0D}, 11, 0},
+    {0x0F, (uint8_t[]){0x0A, 0x05, 0x0D, 0x0B, 0x0D, 0x0D, 0x11, 0x10, 0x1D, 0x1D, 0x1F}, 11, 0},
+    {0x10, (uint8_t[]){0x1F, 0x08, 0x08, 0x06, 0x06, 0x0D, 0x0D, 0x0D, 0x0D, 0x0D, 0x0D}, 11, 0},
+    {0x11, (uint8_t[]){0x16, 0x17, 0x0D, 0x0B, 0x0D, 0x0D, 0x11, 0x10, 0x1C, 0x1C, 0x1E}, 11, 0},
+    {0x12, (uint8_t[]){0x1E, 0x09, 0x09, 0x07, 0x07, 0x0D, 0x0D, 0x0D, 0x0D, 0x0D, 0x0D}, 11, 0},
+    {0x13, (uint8_t[]){0x00, 0x00, 0x00, 0x00}, 4, 0},
+    {0x14, (uint8_t[]){0x00, 0x00, 0x41, 0x41}, 4, 0},
+    {0x15, (uint8_t[]){0x00, 0x00, 0x00, 0x00}, 4, 0},
+    {0x17, (uint8_t[]){0x00}, 1, 0},
+    {0x18, (uint8_t[]){0x85}, 1, 0},
+    {0x19, (uint8_t[]){0x06, 0x09}, 2, 0},
+    {0x1A, (uint8_t[]){0x05, 0x08}, 2, 0},
+    {0x1B, (uint8_t[]){0x0A, 0x04}, 2, 0},
+    {0x26, (uint8_t[]){0x00}, 1, 0},
+    {0x27, (uint8_t[]){0x00}, 1, 0},
+    {0x30, (uint8_t[]){0x06}, 1, 0},
+    {0x12, (uint8_t[]){0x3F, 0x25, 0x27, 0x35, 0x1D, 0x1B, 0x1B, 0x1A, 0x18, 0x0A, 0x2A, 0x21, 0x19, 0x30}, 14, 0},
+    {0x13, (uint8_t[]){0x3F, 0x26, 0x27, 0x35, 0x1E, 0x1C, 0x1C, 0x1A, 0x18, 0x0B, 0x2A, 0x21, 0x19, 0x30}, 14, 0},
+    {0x30, (uint8_t[]){0x0A}, 1, 0},
+    {0x02, (uint8_t[]){0x4F}, 1, 0},
+    {0x0B, (uint8_t[]){0x40}, 1, 0},
+    {0x30, (uint8_t[]){0x0D}, 1, 0},
+    {0x0D, (uint8_t[]){0x04}, 1, 0},
+    {0x10, (uint8_t[]){0x05}, 1, 0},
+    {0x11, (uint8_t[]){0x0C}, 1, 0},
+    {0x12, (uint8_t[]){0x05}, 1, 0},
+    {0x13, (uint8_t[]){0x0C}, 1, 0},
+    {0x30, (uint8_t[]){0x00}, 1, 0},
+    {0x11, (uint8_t[]){0x00}, 0, 120},
+    {0x29, (uint8_t[]){0x00}, 0, 20},
+};
+
 i2c_master_bus_handle_t board_get_i2c_bus(void)
 {
     return s_i2c_bus;
@@ -126,17 +189,27 @@ esp_err_t board_jc1060p470c_init(lv_display_t **out_disp, lv_indev_t **out_touch
     ESP_RETURN_ON_ERROR(esp_ldo_acquire_channel(&ldo_cfg, &ldo_mipi_phy), TAG, "MIPI LDO failed");
 
     esp_lcd_dsi_bus_handle_t dsi_bus = NULL;
-    const esp_lcd_dsi_bus_config_t bus_cfg = JD9165_PANEL_BUS_DSI_2CH_CONFIG();
+    esp_lcd_dsi_bus_config_t bus_cfg = JD9165_PANEL_BUS_DSI_2CH_CONFIG();
+    bus_cfg.lane_bit_rate_mbps = 750;
     ESP_RETURN_ON_ERROR(esp_lcd_new_dsi_bus(&bus_cfg, &dsi_bus), TAG, "DSI bus failed");
 
     esp_lcd_panel_io_handle_t dbi_io = NULL;
     const esp_lcd_dbi_io_config_t dbi_cfg = JD9165_PANEL_IO_DBI_CONFIG();
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_dbi(dsi_bus, &dbi_cfg, &dbi_io), TAG, "DBI IO failed");
 
-    const esp_lcd_dpi_panel_config_t dpi_cfg =
+    esp_lcd_dpi_panel_config_t dpi_cfg =
         JD9165_1024_600_PANEL_60HZ_DPI_CONFIG(LCD_COLOR_FMT_RGB565);
+    dpi_cfg.dpi_clock_freq_mhz              = 52;
+    dpi_cfg.video_timing.hsync_pulse_width  = 24;
+    dpi_cfg.video_timing.hsync_back_porch   = 136;
+    dpi_cfg.video_timing.hsync_front_porch  = 160;
+    dpi_cfg.video_timing.vsync_pulse_width  = 2;
+    dpi_cfg.video_timing.vsync_back_porch   = 21;
+    dpi_cfg.video_timing.vsync_front_porch  = 12;
 
     jd9165_vendor_config_t vendor_cfg = {
+        .init_cmds = s_jd9165_v3_init_cmds,
+        .init_cmds_size = sizeof(s_jd9165_v3_init_cmds) / sizeof(s_jd9165_v3_init_cmds[0]),
         .mipi_config = {
             .dsi_bus = dsi_bus,
             .dpi_config = &dpi_cfg,

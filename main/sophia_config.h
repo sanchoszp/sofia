@@ -27,7 +27,7 @@
  * ============================================================================ */
 #define BOARD_LCD_H_RES        1024
 #define BOARD_LCD_V_RES        600
-#define BOARD_LCD_RST_GPIO     27
+#define BOARD_LCD_RST_GPIO     0
 #define BOARD_LCD_BL_GPIO      23
 #define BOARD_MIPI_LDO_CHAN    3
 #define BOARD_MIPI_LDO_MV      2500
