@@ -1,0 +1,85 @@
+name: Build Sophia P4 V3 Firmware
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      wifi_ssid:
+        description: "Wi-Fi SSID (leave empty to keep main/sophia_config.h)"
+        required: false
+        default: ""
+      wifi_pass:
+        description: "Wi-Fi Password (leave empty to keep main/sophia_config.h)"
+        required: false
+        default: ""
+      hub_host:
+        description: "CyberGirl Hub LAN IP"
+        required: false
+        default: "192.168.1.10"
+      hub_port:
+        description: "CyberGirl Hub Port"
+        required: false
+        default: "8787"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v5.5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Apply workflow Wi-Fi & Hub overrides
+        shell: bash
+        env:
+          IN_SSID: ${{ github.event.inputs.wifi_ssid }}
+          IN_PASS: ${{ github.event.inputs.wifi_pass }}
+          IN_HOST: ${{ github.event.inputs.hub_host }}
+          IN_PORT: ${{ github.event.inputs.hub_port }}
+        run: |
+          python3 - << 'PY'
+          import os, re
+          path = "main/sophia_config.h"
+          with open(path, "r", encoding="utf-8") as f:
+              txt = f.read()
+          def repl_str(macro, val):
+              nonlocal txt
+              if val:
+                  esc = val.replace("\\", "\\\\").replace('"', '\\"')
+                  txt = re.sub(rf'(#define\s+{macro}\s+)"[^"]*"', rf'\1"{esc}"', txt)
+          def repl_int(macro, val):
+              nonlocal txt
+              if val and val.isdigit():
+                  txt = re.sub(rf'(#define\s+{macro}\s+)\d+', rf'\1{val}', txt)
+          repl_str("SOPHIA_WIFI_SSID", os.environ.get("IN_SSID", ""))
+          repl_str("SOPHIA_WIFI_PASS", os.environ.get("IN_PASS", ""))
+          repl_str("SOPHIA_HUB_HOST",  os.environ.get("IN_HOST", ""))
+          repl_int("SOPHIA_HUB_PORT",  os.environ.get("IN_PORT", ""))
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(txt)
+          PY
+
+      - name: Build ESP32-P4 rev v3.x firmware
+        shell: bash
+        run: |
+          idf.py set-target esp32p4
+          idf.py build
+
+      - name: Create single merged binary (flash at 0x0)
+        shell: bash
+        run: |
+          cd build
+          esptool.py --chip esp32p4 merge_bin -o ../sophia-p4-v3-merged.bin @flash_args
+          ls -lh ../sophia-p4-v3-merged.bin
+
+      - name: Upload ready-to-flash firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sophia-p4-v3-firmware-bin
+          path: |
+            sophia-p4-v3-merged.bin
+            build/bootloader/bootloader.bin
+            build/partition_table/partition-table.bin
+            build/sophia_p4_v3.bin
