@@ -75,8 +75,8 @@ static const jd9165_lcd_init_cmd_t s_jd9165_v3_init_cmds[] = {
     {0x12, (uint8_t[]){0x05}, 1, 0},
     {0x13, (uint8_t[]){0x0C}, 1, 0},
     {0x30, (uint8_t[]){0x00}, 1, 0},
-    {0x11, (uint8_t[]){0x00}, 0, 120},
-    {0x29, (uint8_t[]){0x00}, 0, 20},
+    {0x11, (uint8_t[]){0x00}, 1, 120},
+    {0x29, (uint8_t[]){0x00}, 1, 20},
 };
 
 i2c_master_bus_handle_t board_get_i2c_bus(void)
@@ -190,6 +190,7 @@ esp_err_t board_jc1060p470c_init(lv_display_t **out_disp, lv_indev_t **out_touch
 
     esp_lcd_dsi_bus_handle_t dsi_bus = NULL;
     esp_lcd_dsi_bus_config_t bus_cfg = JD9165_PANEL_BUS_DSI_2CH_CONFIG();
+    bus_cfg.phy_clk_src        = 0; /* Auto-select XTAL on ESP32-P4 rev v3.x */
     bus_cfg.lane_bit_rate_mbps = 750;
     ESP_RETURN_ON_ERROR(esp_lcd_new_dsi_bus(&bus_cfg, &dsi_bus), TAG, "DSI bus failed");
 
@@ -199,7 +200,9 @@ esp_err_t board_jc1060p470c_init(lv_display_t **out_disp, lv_indev_t **out_touch
 
     esp_lcd_dpi_panel_config_t dpi_cfg =
         JD9165_1024_600_PANEL_60HZ_DPI_CONFIG(LCD_COLOR_FMT_RGB565);
-    dpi_cfg.dpi_clock_freq_mhz              = 52;
+    dpi_cfg.num_fbs                         = 2;
+    dpi_cfg.dpi_clk_src                     = 0;
+    dpi_cfg.dpi_clock_freq_mhz              = 48; /* Exact 240/5 MHz -> fixes IDF #19188 azure screen on P4 v3.2 */
     dpi_cfg.video_timing.hsync_pulse_width  = 24;
     dpi_cfg.video_timing.hsync_back_porch   = 136;
     dpi_cfg.video_timing.hsync_front_porch  = 160;
@@ -246,7 +249,7 @@ esp_err_t board_jc1060p470c_init(lv_display_t **out_disp, lv_indev_t **out_touch
         .flags    = { .buff_dma = false, .buff_spiram = true, .swap_bytes = false },
     };
     const lvgl_port_display_dsi_cfg_t disp_dsi_cfg = {
-        .flags = { .avoid_tearing = false },
+        .flags = { .avoid_tearing = true },
     };
 
     lv_display_t *disp = lvgl_port_add_disp_dsi(&disp_cfg, &disp_dsi_cfg);
