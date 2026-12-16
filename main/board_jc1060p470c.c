@@ -137,7 +137,6 @@ esp_err_t board_jc1060p470c_init(lv_display_t **out_disp, lv_indev_t **out_touch
         JD9165_1024_600_PANEL_60HZ_DPI_CONFIG(LCD_COLOR_FMT_RGB565);
 
     jd9165_vendor_config_t vendor_cfg = {
-        .flags = { .use_mipi_interface = 1 },
         .mipi_config = {
             .dsi_bus = dsi_bus,
             .dpi_config = &dpi_cfg,
