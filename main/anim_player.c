@@ -1,4 +1,5 @@
 #include "anim_player.h"
+#include "camera_ov02c10.h"
 #include "sd_storage.h"
 #include "sophia_config.h"
 
@@ -171,6 +172,11 @@ static void anim_player_task(void *arg)
                 open_path[0] = '\0';
             }
             s_has_frame = false;
+            vTaskDelay(pdMS_TO_TICKS(80));
+            continue;
+        }
+
+        if (camera_ov02c10_is_watching()) {
             vTaskDelay(pdMS_TO_TICKS(80));
             continue;
         }

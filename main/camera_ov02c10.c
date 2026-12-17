@@ -9,6 +9,9 @@
 #include "esp_heap_caps.h"
 #include "esp_cache.h"
 #include "driver/isp.h"
+#include "driver/jpeg_encode.h"
+#include "esp_timer.h"
+#include "ws_aikoder.h"
 #include "esp_cam_ctlr.h"
 #include "esp_cam_ctlr_csi.h"
 #include "freertos/FreeRTOS.h"
@@ -76,6 +79,16 @@ static i2c_master_bus_handle_t s_i2c_bus = NULL;
 static i2c_master_dev_handle_t s_sccb = NULL;
 static esp_cam_ctlr_handle_t   s_cam = NULL;
 static isp_proc_handle_t       s_isp = NULL;
+static jpeg_encoder_handle_t   s_jenc = NULL;
+static uint8_t                *s_jenc_in = NULL;
+static uint8_t                *s_jenc_out = NULL;
+static size_t                  s_jenc_in_cap = 0;
+static size_t                  s_jenc_out_cap = 0;
+static float                   s_wb_r = 1.42f;
+static float                   s_wb_g = 0.90f;
+static float                   s_wb_b = 1.36f;
+static uint8_t                 s_ae_gain = 0x08;
+static uint32_t                s_jpg_sent_cnt = 0;
 static uint8_t                *s_fb[OV_CAM_NBUF] = { NULL, NULL };
 static uint8_t                *s_prev_buf[2] = { NULL, NULL };
 static lv_image_dsc_t          s_prev_dsc[2];
@@ -141,6 +154,90 @@ static void downscale_center_to_preview(const uint16_t *src_1080p, uint16_t *dst
     }
 }
 
+
+static float clampf_cam(float v, float lo, float hi)
+{
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static void apply_isp_wb(float r, float g, float b)
+{
+    if (!s_isp) return;
+    esp_isp_ccm_config_t ccm = {
+        .matrix = {
+            { r,    0.0f, 0.0f },
+            { 0.0f, g,    0.0f },
+            { 0.0f, 0.0f, b    },
+        },
+        .saturation = true,
+    };
+    esp_isp_ccm_configure(s_isp, &ccm);
+}
+
+/* Smooth Gray-World AWB (updates ISP CCM) + gentle OV02C10 Auto-Exposure */
+static void update_awb_and_ae(const uint16_t *rgb565_352)
+{
+    uint64_t sum_r = 0, sum_g = 0, sum_b = 0;
+    uint32_t cnt = 0;
+    uint64_t sum_y = 0;
+    uint32_t y_cnt = 0;
+
+    for (int y = 16; y < OV_PREV_H - 16; y += 4) {
+        const uint16_t *row = rgb565_352 + (size_t)y * OV_PREV_W;
+        for (int x = 16; x < OV_PREV_W - 16; x += 4) {
+            uint16_t p = row[x];
+            uint32_t r = ((p >> 11) & 0x1F) * 255u / 31u;
+            uint32_t g = ((p >> 5)  & 0x3F) * 255u / 63u;
+            uint32_t b = ( p        & 0x1F) * 255u / 31u;
+            uint32_t luma = (r * 77u + g * 150u + b * 29u) >> 8;
+            sum_y += luma;
+            y_cnt++;
+            /* Exclude crushed blacks & clipped highlights from WB stats */
+            if (luma >= 20u && r < 245u && g < 245u && b < 245u) {
+                sum_r += r;
+                sum_g += g;
+                sum_b += b;
+                cnt++;
+            }
+        }
+    }
+
+    if (cnt >= 200u) {
+        float mr = (float)sum_r / (float)cnt;
+        float mg = (float)sum_g / (float)cnt;
+        float mb = (float)sum_b / (float)cnt;
+        if (mr > 6.0f && mg > 6.0f && mb > 6.0f) {
+            float gray = (mr + mg + mb) / 3.0f;
+            /* Damped multiplicative update toward neutral gray */
+            float nr = s_wb_r * (1.0f + 0.22f * ((gray / mr) - 1.0f));
+            float ng = s_wb_g * (1.0f + 0.22f * ((gray / mg) - 1.0f));
+            float nb = s_wb_b * (1.0f + 0.22f * ((gray / mb) - 1.0f));
+            /* Keep average gain ~1.12 so brightness stays steady */
+            float norm = 1.12f / ((nr + ng + nb) / 3.0f);
+            s_wb_r = clampf_cam(nr * norm, 0.65f, 2.25f);
+            s_wb_g = clampf_cam(ng * norm, 0.65f, 1.65f);
+            s_wb_b = clampf_cam(nb * norm, 0.65f, 2.25f);
+            apply_isp_wb(s_wb_r, s_wb_g, s_wb_b);
+        }
+    }
+
+    if (y_cnt > 0 && s_sccb) {
+        uint32_t mean_y = (uint32_t)(sum_y / y_cnt);
+        uint8_t next_gain = s_ae_gain;
+        if (mean_y < 68u && s_ae_gain < 0x0Fu) {
+            next_gain = s_ae_gain + 1u;
+        } else if (mean_y > 188u && s_ae_gain > 0x02u) {
+            next_gain = s_ae_gain - 1u;
+        }
+        if (next_gain != s_ae_gain) {
+            s_ae_gain = next_gain;
+            sccb_w8(0x3508, s_ae_gain);
+        }
+    }
+}
+
 static void cam_stream_cleanup(void)
 {
     if (s_sccb) {
@@ -152,7 +249,14 @@ static void cam_stream_cleanup(void)
         esp_cam_ctlr_del(s_cam);
         s_cam = NULL;
     }
+    if (s_jenc) {
+        jpeg_del_encoder_engine(s_jenc);
+        s_jenc = NULL;
+    }
+    if (s_jenc_in)  { free(s_jenc_in);  s_jenc_in = NULL;  s_jenc_in_cap = 0; }
+    if (s_jenc_out) { free(s_jenc_out); s_jenc_out = NULL; s_jenc_out_cap = 0; }
     if (s_isp) {
+        esp_isp_ccm_disable(s_isp);
         esp_isp_disable(s_isp);
         esp_isp_del_processor(s_isp);
         s_isp = NULL;
@@ -178,6 +282,10 @@ static void cam_stream_cleanup(void)
 static void cam_capture_task(void *arg)
 {
     (void)arg;
+    int64_t last_jpg_ms = 0;
+    uint32_t frame_cnt = 0;
+    s_jpg_sent_cnt = 0;
+
     while (!s_stop_req) {
         void *buf = NULL;
         if (xQueueReceive(s_done_q, &buf, pdMS_TO_TICKS(100)) == pdTRUE && buf) {
@@ -187,6 +295,45 @@ static void cam_capture_task(void *arg)
             s_prev_front = back;
             s_prev_seq++;
             s_prev_ready = true;
+            frame_cnt++;
+
+            /* Run Gray-World AWB + gentle AE every 8 frames */
+            if ((frame_cnt % 8u) == 2u) {
+                update_awb_and_ae((const uint16_t *)s_prev_buf[back]);
+            }
+
+            /* Encode 352x352 RGB565 -> HW JPEG (Q75) and stream [0x05][JPEG] to Hub at ~1 fps */
+            int64_t now_ms = esp_timer_get_time() / 1000;
+            if (s_jenc && s_jenc_in && s_jenc_out &&
+                ws_aikoder_is_connected() && (now_ms - last_jpg_ms >= 1000)) {
+                last_jpg_ms = now_ms;
+                memcpy(s_jenc_in, s_prev_buf[back], OV_PREV_BYTES);
+                jpeg_encode_cfg_t enc_cfg = {
+                    .height        = OV_PREV_H,
+                    .width         = OV_PREV_W,
+                    .src_type      = JPEG_ENCODE_IN_FORMAT_RGB565,
+                    .sub_sample    = JPEG_DOWN_SAMPLING_YUV420,
+                    .image_quality = 75,
+                };
+                uint32_t jpg_len = 0;
+                esp_err_t jerr = jpeg_encoder_process(
+                    s_jenc, &enc_cfg,
+                    s_jenc_in, OV_PREV_BYTES,
+                    s_jenc_out, s_jenc_out_cap,
+                    &jpg_len);
+                if (jerr == ESP_OK && jpg_len > 100 && jpg_len <= s_jenc_out_cap) {
+                    if (ws_aikoder_send_camera_jpeg(s_jenc_out, jpg_len)) {
+                        s_jpg_sent_cnt++;
+                        if (s_jpg_sent_cnt == 1 || (s_jpg_sent_cnt % 30u) == 0u) {
+                            ESP_LOGI(TAG, "OV02C10 -> Hub JPEG #%lu (%lu B, WB=%.2f/%.2f/%.2f, AE=0x%02X)",
+                                     (unsigned long)s_jpg_sent_cnt, (unsigned long)jpg_len,
+                                     s_wb_r, s_wb_g, s_wb_b, s_ae_gain);
+                        }
+                    }
+                } else if (jerr != ESP_OK) {
+                    ESP_LOGW(TAG, "HW JPEG encode failed: %s", esp_err_to_name(jerr));
+                }
+            }
         }
     }
 
@@ -314,11 +461,36 @@ static bool cam_stream_start(void)
     esp_isp_demosaic_configure(s_isp, &demo);
     esp_isp_demosaic_enable(s_isp);
 
+    /* Enable ISP CCM with natural initial white balance (removes raw Bayer green cast) */
+    s_wb_r = 1.42f;
+    s_wb_g = 0.90f;
+    s_wb_b = 1.36f;
+    s_ae_gain = 0x08;
+    apply_isp_wb(s_wb_r, s_wb_g, s_wb_b);
+    esp_isp_ccm_enable(s_isp);
+
     esp_isp_color_config_t col = { 0 };
     col.color_contrast.val   = 1u << 7;
-    col.color_saturation.val = (1u << 7) | 38u;
+    col.color_saturation.val = (1u << 7) | 16u;
     if (esp_isp_color_configure(s_isp, &col) == ESP_OK) {
         esp_isp_color_enable(s_isp);
+    }
+
+    /* Init ESP32-P4 HW JPEG encoder for 1fps Hub Vision streaming */
+    jpeg_encode_engine_cfg_t jcfg = {
+        .intr_priority = 0,
+        .timeout_ms    = 120,
+    };
+    if (jpeg_new_encoder_engine(&jcfg, &s_jenc) == ESP_OK) {
+        jpeg_encode_memory_alloc_cfg_t in_mcfg  = { .buffer_direction = JPEG_ENC_ALLOC_INPUT_BUFFER };
+        jpeg_encode_memory_alloc_cfg_t out_mcfg = { .buffer_direction = JPEG_ENC_ALLOC_OUTPUT_BUFFER };
+        s_jenc_in  = (uint8_t *)jpeg_alloc_encoder_mem(OV_PREV_BYTES, &in_mcfg,  &s_jenc_in_cap);
+        s_jenc_out = (uint8_t *)jpeg_alloc_encoder_mem(65536,         &out_mcfg, &s_jenc_out_cap);
+        if (!s_jenc_in || !s_jenc_out) {
+            ESP_LOGW(TAG, "HW JPEG encoder buffers alloc failed (preview will still work)");
+        }
+    } else {
+        ESP_LOGW(TAG, "HW JPEG encoder unavailable (preview will still work)");
     }
 
     if (esp_cam_ctlr_start(s_cam) != ESP_OK) {
@@ -333,7 +505,7 @@ static bool cam_stream_start(void)
 
     s_stop_req = false;
     s_watch_on = true;
-    xTaskCreatePinnedToCore(cam_capture_task, "ov02c10_cap", 4096, NULL, 3, &s_cam_task, 0);
+    xTaskCreatePinnedToCore(cam_capture_task, "ov02c10_cap", 6144, NULL, 3, &s_cam_task, 0);
     snprintf(s_status_msg, sizeof(s_status_msg), "OV02C10 LIVE");
     ESP_LOGI(TAG, "OV02C10 live preview started (1920x1080 -> 352x352)");
     return true;

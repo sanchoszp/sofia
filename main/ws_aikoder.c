@@ -324,3 +324,39 @@ void ws_aikoder_stop_session(void)
     const char *msg = "{\"type\":\"session_stop\"}";
     ws_send_text_safe(msg, (int)strlen(msg));
 }
+
+static uint8_t *s_cam_ws_buf = NULL;
+static size_t   s_cam_ws_cap = 0;
+
+bool ws_aikoder_send_camera_jpeg(const uint8_t *jpg, size_t len)
+{
+    if (!s_ws || !s_ws_connected || !s_ws_tx_mux || !jpg || len == 0 || len > 96 * 1024) {
+        return false;
+    }
+    if (!esp_websocket_client_is_connected(s_ws)) return false;
+
+    /* Short lock timeout so camera frames never stall voice mic audio */
+    if (xSemaphoreTake(s_ws_tx_mux, pdMS_TO_TICKS(250)) != pdTRUE) {
+        return false;
+    }
+    bool ok = false;
+    if (s_ws_connected && esp_websocket_client_is_connected(s_ws)) {
+        size_t need = len + 1;
+        if (need > s_cam_ws_cap) {
+            uint8_t *nb = (uint8_t *)heap_caps_malloc(need, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (nb) {
+                if (s_cam_ws_buf) heap_caps_free(s_cam_ws_buf);
+                s_cam_ws_buf = nb;
+                s_cam_ws_cap = need;
+            }
+        }
+        if (s_cam_ws_buf && s_cam_ws_cap >= need) {
+            s_cam_ws_buf[0] = 0x05;
+            memcpy(s_cam_ws_buf + 1, jpg, len);
+            int sent = esp_websocket_client_send_bin(s_ws, (const char *)s_cam_ws_buf, (int)need, pdMS_TO_TICKS(1000));
+            ok = (sent == (int)need);
+        }
+    }
+    xSemaphoreGive(s_ws_tx_mux);
+    return ok;
+}

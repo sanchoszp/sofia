@@ -1,6 +1,8 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -18,6 +20,9 @@ void ws_aikoder_toggle_talk(void);
 /* Explicitly start or stop a voice session */
 void ws_aikoder_start_session(void);
 void ws_aikoder_stop_session(void);
+
+/* Send a camera JPEG frame ([0x05][JPEG]) to Hub over /ws/device */
+bool ws_aikoder_send_camera_jpeg(const uint8_t *jpg, size_t len);
 
 #ifdef __cplusplus
 }
