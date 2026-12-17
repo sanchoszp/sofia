@@ -236,7 +236,7 @@ static bool cam_stream_start(void)
         .v_res                  = OV_CAM_H,
         .lane_bit_rate_mbps     = OV_CAM_LANE_MBPS,
         .input_data_color_type  = CAM_CTLR_COLOR_RAW10,
-        .output_data_color_type = CAM_CTLR_COLOR_RGB565,
+        .output_data_color_type = CAM_CTLR_COLOR_RAW10,
         .data_lane_num          = 2,
         .byte_swap_en           = false,
         .queue_items            = OV_CAM_NBUF,
