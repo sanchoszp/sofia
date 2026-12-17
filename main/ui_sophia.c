@@ -420,7 +420,7 @@ static void ui_anim_cb(lv_timer_t *t)
              camera_ov02c10_is_ready() ? (cam_on ? "LIVE" : "OK") : "--");
     lv_label_set_text(s_ui.lbl_hw_badges, hw);
 
-    char rt[80];
+    char rt[128];
     snprintf(rt, sizeof(rt), "%s | %s",
              music_fun ? "dancing to music" : st.routine,
              cam_on ? "OV02C10" : st.active_skin);
