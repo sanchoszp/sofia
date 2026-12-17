@@ -1,36 +1,62 @@
 #include "audio_es8311.h"
 #include "sophia_config.h"
+#include "sd_storage.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "driver/gpio.h"
 #include "driver/i2s_std.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "freertos/queue.h"
+#include "freertos/semphr.h"
 
 static const char *TAG = "audio_es8311";
 
+/* 256 KB PSRAM ring buffer = 131072 samples (~5.46 sec @ 24 kHz mono s16le) */
+#define PCM_RING_SAMPLES (128 * 1024)
+#define PCM_RING_MASK    (PCM_RING_SAMPLES - 1)
+
 static bool s_ready = false;
+static bool s_mic_ok = false;
 static volatile bool s_playing = false;
+static volatile int s_out_level = 0;
+
 static i2s_chan_handle_t s_tx_chan = NULL;
+static i2s_chan_handle_t s_rx_chan = NULL;
 static i2c_master_dev_handle_t s_es_dev = NULL;
-static QueueHandle_t s_sfx_q = NULL;
+
+static int16_t *s_ring = NULL;
+static volatile uint32_t s_ring_wr = 0;
+static volatile uint32_t s_ring_rd = 0;
+static SemaphoreHandle_t s_ring_mux = NULL;
+
+/* DC-blocker state for mic */
+static float s_dc_prev_x = 0.0f;
+static float s_dc_prev_y = 0.0f;
 
 static esp_err_t es_write_reg(uint8_t reg, uint8_t val)
 {
+    if (!s_es_dev) return ESP_ERR_INVALID_STATE;
     uint8_t buf[2] = { reg, val };
     return i2c_master_transmit(s_es_dev, buf, sizeof(buf), 100);
 }
 
-static esp_err_t es8311_hw_setup(void)
+static esp_err_t es8311_hw_setup(int vol_0_100, int mic_gain_db)
 {
-    /* Soft reset & power-up sequence for ES8311 @ 24kHz MCLK=256*Fs */
+    uint8_t dac_vol = (uint8_t)((vol_0_100 * 255) / 100);
+    int gain_step = mic_gain_db / 6;
+    if (gain_step < 0) gain_step = 0;
+    if (gain_step > 7) gain_step = 7;
+
+    /* Full-duplex DAC + Analog MIC1 ADC sequence for ES8311 @ 24 kHz MCLK=256*Fs */
     const uint8_t init_seq[][2] = {
-        { 0x00, 0x1F }, /* Reset */
+        { 0x00, 0x1F }, /* Soft reset */
+        { 0x00, 0x00 }, /* Clear reset */
         { 0x00, 0x80 }, /* Power on, slave mode */
-        { 0x01, 0x3F }, /* Enable MCLK/BCLK/DAC clocks */
+        { 0x01, 0x3F }, /* Enable MCLK/BCLK/ADC/DAC clocks */
         { 0x02, 0x00 }, /* Clock pre-divider = 1 */
         { 0x03, 0x10 }, /* ADC OSR */
         { 0x04, 0x10 }, /* DAC OSR */
@@ -41,97 +67,241 @@ static esp_err_t es8311_hw_setup(void)
         { 0x09, 0x0C }, /* SDP IN: 16-bit I2S */
         { 0x0A, 0x0C }, /* SDP OUT: 16-bit I2S */
         { 0x0D, 0x01 }, /* System power-up */
-        { 0x0E, 0x02 }, /* Analog power-up */
-        { 0x12, 0x00 }, /* Enable DAC */
+        { 0x0E, 0x02 }, /* Enable analog PGA + ADC modulator */
+        { 0x12, 0x00 }, /* Power-up DAC */
         { 0x13, 0x10 }, /* Enable HP/Speaker output drive */
-        { 0x1C, 0x6A }, /* EQ / DC offset cancel */
-        { 0x32, 0xBF }, /* DAC volume (~75%, pleasant room level) */
-        { 0x37, 0x08 }, /* DAC ramp rate */
+        { 0x14, 0x1A }, /* Enable analog MIC1 + max PGA gain */
+        { 0x16, (uint8_t)gain_step }, /* ADC mic gain scale (0..42dB) */
+        { 0x17, 0xC8 }, /* ADC digital volume */
+        { 0x1C, 0x6A }, /* ADC EQ bypass + digital DC offset cancel */
+        { 0x32, dac_vol }, /* DAC volume */
+        { 0x37, 0x08 }, /* DAC ramp rate / EQ bypass */
     };
 
     for (size_t i = 0; i < sizeof(init_seq) / sizeof(init_seq[0]); i++) {
         esp_err_t err = es_write_reg(init_seq[i][0], init_seq[i][1]);
         if (err != ESP_OK) return err;
-        if (i == 0) vTaskDelay(pdMS_TO_TICKS(15));
+        if (i == 0) vTaskDelay(pdMS_TO_TICKS(20));
     }
     return ESP_OK;
 }
 
-static void play_tone_ms(float freq_hz, int duration_ms, float amp)
+void audio_es8311_set_volume(int vol_0_100)
 {
-    if (!s_tx_chan || duration_ms <= 0) return;
+    if (!s_ready) return;
+    if (vol_0_100 < 0) vol_0_100 = 0;
+    if (vol_0_100 > 100) vol_0_100 = 100;
+    es_write_reg(0x32, (uint8_t)((vol_0_100 * 255) / 100));
+}
 
+void audio_es8311_set_mic_gain(int gain_db)
+{
+    if (!s_ready) return;
+    int step = gain_db / 6;
+    if (step < 0) step = 0;
+    if (step > 7) step = 7;
+    es_write_reg(0x16, (uint8_t)step);
+}
+
+void audio_es8311_push_pcm24k(const int16_t *pcm, size_t samples)
+{
+    if (!s_ready || !s_ring || !pcm || samples == 0) return;
+
+    if (xSemaphoreTake(s_ring_mux, pdMS_TO_TICKS(10)) != pdTRUE) return;
+    uint32_t wr = s_ring_wr;
+    uint32_t rd = s_ring_rd;
+    uint32_t used = wr - rd;
+    uint32_t free_sp = (PCM_RING_SAMPLES - 1) - used;
+    if (samples > free_sp) {
+        /* Drop oldest samples if overflowing so playback stays live */
+        uint32_t drop = (uint32_t)samples - free_sp;
+        s_ring_rd = rd + drop;
+    }
+    for (size_t i = 0; i < samples; i++) {
+        s_ring[wr & PCM_RING_MASK] = pcm[i];
+        wr++;
+    }
+    s_ring_wr = wr;
+    xSemaphoreGive(s_ring_mux);
+}
+
+void audio_es8311_clear_playback(void)
+{
+    if (!s_ring_mux) return;
+    if (xSemaphoreTake(s_ring_mux, pdMS_TO_TICKS(20)) == pdTRUE) {
+        s_ring_rd = s_ring_wr;
+        s_out_level = 0;
+        xSemaphoreGive(s_ring_mux);
+    }
+}
+
+static void push_tone_ms(float freq_hz, int duration_ms, float amp)
+{
+    if (!s_ready || duration_ms <= 0) return;
     const int sr = BOARD_AUDIO_SAMPLE_HZ;
-    const int total_samples = (sr * duration_ms) / 1000;
-    int16_t chunk[256 * 2]; /* stereo 16-bit */
+    const int total = (sr * duration_ms) / 1000;
+    int16_t chunk[256];
     int done = 0;
 
-    while (done < total_samples) {
-        int n = total_samples - done;
+    while (done < total) {
+        int n = total - done;
         if (n > 256) n = 256;
         for (int i = 0; i < n; i++) {
             int idx = done + i;
             float env = 1.0f;
-            int fade = sr / 100; /* 10ms soft attack/release */
+            int fade = sr / 100;
             if (idx < fade) env = (float)idx / (float)fade;
-            else if (total_samples - idx < fade) env = (float)(total_samples - idx) / (float)fade;
-
+            else if (total - idx < fade) env = (float)(total - idx) / (float)fade;
             float s = sinf(2.0f * 3.14159265f * freq_hz * ((float)idx / (float)sr));
-            int16_t v = (int16_t)(s * env * amp * 26000.0f);
-            chunk[2 * i]     = v;
-            chunk[2 * i + 1] = v;
+            chunk[i] = (int16_t)(s * env * amp * 24000.0f);
         }
-        size_t written = 0;
-        i2s_channel_write(s_tx_chan, chunk, (size_t)n * 4, &written, pdMS_TO_TICKS(200));
+        audio_es8311_push_pcm24k(chunk, (size_t)n);
         done += n;
     }
 }
 
-static void audio_task(void *arg)
+void audio_es8311_play(sophia_sfx_t sfx)
+{
+    if (!s_ready) return;
+    switch (sfx) {
+        case SOPHIA_SFX_BOOT:
+            push_tone_ms(523.25f, 80, 0.35f);
+            push_tone_ms(659.25f, 80, 0.35f);
+            push_tone_ms(783.99f, 130, 0.40f);
+            break;
+        case SOPHIA_SFX_PET:
+            push_tone_ms(698.46f, 70, 0.35f);
+            push_tone_ms(880.00f, 100, 0.38f);
+            push_tone_ms(1046.5f, 130, 0.35f);
+            break;
+        case SOPHIA_SFX_COFFEE:
+            push_tone_ms(587.33f, 75, 0.38f);
+            push_tone_ms(880.00f, 85, 0.40f);
+            push_tone_ms(1174.6f, 120, 0.38f);
+            break;
+        case SOPHIA_SFX_SOOTHE:
+            push_tone_ms(440.00f, 120, 0.30f);
+            push_tone_ms(392.00f, 180, 0.28f);
+            break;
+        case SOPHIA_SFX_ALERT:
+            push_tone_ms(880.00f, 150, 0.50f);
+            push_tone_ms(660.00f, 200, 0.50f);
+            break;
+        case SOPHIA_SFX_CAM:
+            push_tone_ms(1320.0f, 50, 0.35f);
+            push_tone_ms(990.0f,  70, 0.30f);
+            break;
+        case SOPHIA_SFX_WAKE:
+            push_tone_ms(783.99f, 65, 0.35f);
+            push_tone_ms(1174.6f, 95, 0.38f);
+            break;
+    }
+}
+
+static void audio_play_task(void *arg)
 {
     (void)arg;
-    sophia_sfx_t sfx;
-    while (1) {
-        if (xQueueReceive(s_sfx_q, &sfx, portMAX_DELAY) != pdTRUE) continue;
-        s_playing = true;
-        gpio_set_level(BOARD_AUDIO_PA_GPIO, 1);
-        vTaskDelay(pdMS_TO_TICKS(10));
+    const size_t chunk_samples = 480; /* 20 ms @ 24 kHz */
+    int16_t *stereo = (int16_t *)heap_caps_malloc(chunk_samples * 2 * sizeof(int16_t),
+                                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!stereo) {
+        ESP_LOGE(TAG, "Failed to alloc playback staging buffer");
+        vTaskDelete(NULL);
+        return;
+    }
 
-        switch (sfx) {
-            case SOPHIA_SFX_BOOT:
-                play_tone_ms(523.25f, 90, 0.35f);  /* C5 */
-                play_tone_ms(659.25f, 90, 0.35f);  /* E5 */
-                play_tone_ms(783.99f, 150, 0.40f); /* G5 */
-                break;
-            case SOPHIA_SFX_PET:
-                play_tone_ms(698.46f, 80, 0.35f);  /* F5 */
-                play_tone_ms(880.00f, 120, 0.38f); /* A5 */
-                play_tone_ms(1046.5f, 150, 0.35f); /* C6 */
-                break;
-            case SOPHIA_SFX_COFFEE:
-                play_tone_ms(587.33f, 80, 0.38f);
-                play_tone_ms(880.00f, 90, 0.40f);
-                play_tone_ms(1174.6f, 140, 0.38f);
-                break;
-            case SOPHIA_SFX_SOOTHE:
-                play_tone_ms(440.00f, 140, 0.30f);
-                play_tone_ms(392.00f, 200, 0.28f);
-                break;
-            case SOPHIA_SFX_ALERT:
-                play_tone_ms(880.00f, 160, 0.50f);
-                vTaskDelay(pdMS_TO_TICKS(70));
-                play_tone_ms(660.00f, 220, 0.50f);
-                break;
-            case SOPHIA_SFX_CAM:
-                play_tone_ms(1320.0f, 55, 0.35f);
-                play_tone_ms(990.0f,  75, 0.30f);
-                break;
+    int idle_ticks = 0;
+    bool pa_on = false;
+
+    while (1) {
+        size_t avail = 0;
+        if (xSemaphoreTake(s_ring_mux, pdMS_TO_TICKS(10)) == pdTRUE) {
+            uint32_t wr = s_ring_wr;
+            uint32_t rd = s_ring_rd;
+            avail = (size_t)(wr - rd);
+            if (avail > chunk_samples) avail = chunk_samples;
+            if (avail > 0) {
+                int64_t sum_abs = 0;
+                for (size_t i = 0; i < avail; i++) {
+                    int16_t v = s_ring[(rd + i) & PCM_RING_MASK];
+                    stereo[2 * i]     = v;
+                    stereo[2 * i + 1] = v;
+                    sum_abs += (v < 0) ? -v : v;
+                }
+                s_ring_rd = rd + (uint32_t)avail;
+                int avg = (int)(sum_abs / (int64_t)avail);
+                int lvl = (avg * 100) / 9000;
+                if (lvl > 100) lvl = 100;
+                s_out_level = lvl;
+            }
+            xSemaphoreGive(s_ring_mux);
         }
 
-        vTaskDelay(pdMS_TO_TICKS(20));
-        gpio_set_level(BOARD_AUDIO_PA_GPIO, 0);
-        s_playing = false;
+        if (avail > 0) {
+            idle_ticks = 0;
+            if (!pa_on) {
+                gpio_set_level(BOARD_AUDIO_PA_GPIO, 1);
+                pa_on = true;
+                vTaskDelay(pdMS_TO_TICKS(6));
+            }
+            s_playing = true;
+            size_t written = 0;
+            i2s_channel_write(s_tx_chan, stereo, avail * 4, &written, pdMS_TO_TICKS(100));
+        } else {
+            s_out_level = 0;
+            if (pa_on) {
+                idle_ticks++;
+                if (idle_ticks >= 25) { /* ~250ms silence -> mute PA to avoid hiss */
+                    gpio_set_level(BOARD_AUDIO_PA_GPIO, 0);
+                    pa_on = false;
+                    s_playing = false;
+                }
+            } else {
+                s_playing = false;
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
     }
+}
+
+size_t audio_es8311_read_mic16k(int16_t *out_16k, size_t max_samples)
+{
+    if (!s_mic_ok || !s_rx_chan || !out_16k || max_samples < 480) return 0;
+
+    /* Read 720 stereo frames @ 24 kHz (30 ms) -> downsample exact 3:2 -> 480 samples @ 16 kHz */
+    static int16_t s_rx_stereo[720 * 2];
+    size_t bytes_read = 0;
+    esp_err_t err = i2s_channel_read(s_rx_chan, s_rx_stereo, sizeof(s_rx_stereo),
+                                     &bytes_read, pdMS_TO_TICKS(100));
+    if (err != ESP_OK || bytes_read < 12) return 0;
+
+    size_t frames_24k = bytes_read / 4; /* stereo s16le = 4 bytes/frame */
+    size_t out_n = 0;
+
+    for (size_t i = 0; i + 2 < frames_24k && out_n + 1 < max_samples; i += 3) {
+        /* Left channel carries ES8311 analog MIC1 */
+        float x0 = (float)s_rx_stereo[2 * i];
+        float x1 = (float)s_rx_stereo[2 * (i + 1)];
+        float x2 = (float)s_rx_stereo[2 * (i + 2)];
+
+        /* Simple 1st-order DC blocker (R=0.995) */
+        float y0 = x0 - s_dc_prev_x + 0.995f * s_dc_prev_y;
+        s_dc_prev_x = x0; s_dc_prev_y = y0;
+        float y1 = x1 - s_dc_prev_x + 0.995f * s_dc_prev_y;
+        s_dc_prev_x = x1; s_dc_prev_y = y1;
+        float y2 = x2 - s_dc_prev_x + 0.995f * s_dc_prev_y;
+        s_dc_prev_x = x2; s_dc_prev_y = y2;
+
+        float o0 = y0;
+        float o1 = 0.5f * (y1 + y2);
+
+        if (o0 > 32767.0f) o0 = 32767.0f; else if (o0 < -32768.0f) o0 = -32768.0f;
+        if (o1 > 32767.0f) o1 = 32767.0f; else if (o1 < -32768.0f) o1 = -32768.0f;
+
+        out_16k[out_n++] = (int16_t)o0;
+        out_16k[out_n++] = (int16_t)o1;
+    }
+    return out_n;
 }
 
 esp_err_t audio_es8311_init(i2c_master_bus_handle_t i2c_bus)
@@ -161,8 +331,10 @@ esp_err_t audio_es8311_init(i2c_master_bus_handle_t i2c_bus)
     esp_err_t err = i2c_master_bus_add_device(i2c_bus, &dev_cfg, &s_es_dev);
     if (err != ESP_OK) return err;
 
+    /* Full-duplex I2S0: TX (speaker) + RX (onboard MIC1 on GPIO48) */
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-    err = i2s_new_channel(&chan_cfg, &s_tx_chan, NULL);
+    chan_cfg.auto_clear = true;
+    err = i2s_new_channel(&chan_cfg, &s_tx_chan, &s_rx_chan);
     if (err != ESP_OK) return err;
 
     i2s_std_config_t std_cfg = {
@@ -173,34 +345,45 @@ esp_err_t audio_es8311_init(i2c_master_bus_handle_t i2c_bus)
             .bclk = BOARD_I2S_BCLK_GPIO,
             .ws   = BOARD_I2S_WS_GPIO,
             .dout = BOARD_I2S_DOUT_GPIO,
-            .din  = I2S_GPIO_UNUSED,
+            .din  = BOARD_I2S_DIN_GPIO,
             .invert_flags = { .mclk_inv = false, .bclk_inv = false, .ws_inv = false },
         },
     };
+
     err = i2s_channel_init_std_mode(s_tx_chan, &std_cfg);
     if (err != ESP_OK) return err;
-
     err = i2s_channel_enable(s_tx_chan);
     if (err != ESP_OK) return err;
 
-    err = es8311_hw_setup();
+    if (i2s_channel_init_std_mode(s_rx_chan, &std_cfg) == ESP_OK &&
+        i2s_channel_enable(s_rx_chan) == ESP_OK) {
+        s_mic_ok = true;
+    } else {
+        ESP_LOGW(TAG, "I2S RX (mic) init failed — continuing speaker-only");
+        s_rx_chan = NULL;
+        s_mic_ok = false;
+    }
+
+    const sophia_runtime_cfg_t *rcfg = sd_storage_get_cfg();
+    err = es8311_hw_setup(rcfg ? rcfg->volume : 80, rcfg ? rcfg->mic_gain : 30);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "ES8311 register setup failed: %s", esp_err_to_name(err));
         return err;
     }
 
-    s_sfx_q = xQueueCreate(6, sizeof(sophia_sfx_t));
-    xTaskCreatePinnedToCore(audio_task, "sophia_audio", 4096, NULL, 3, NULL, 1);
+    s_ring = (int16_t *)heap_caps_malloc(PCM_RING_SAMPLES * sizeof(int16_t),
+                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_ring_mux = xSemaphoreCreateMutex();
+    if (!s_ring || !s_ring_mux) return ESP_ERR_NO_MEM;
+
     s_ready = true;
-    ESP_LOGI(TAG, "ES8311 + NS4150 (PA GPIO %d) ready", BOARD_AUDIO_PA_GPIO);
+    xTaskCreatePinnedToCore(audio_play_task, "sophia_audio", 4096, NULL, 5, NULL, 1);
+    ESP_LOGI(TAG, "ES8311 full-duplex ready (PA GPIO %d, MIC DIN GPIO %d, mic=%s)",
+             BOARD_AUDIO_PA_GPIO, BOARD_I2S_DIN_GPIO, s_mic_ok ? "OK" : "OFF");
     return ESP_OK;
 }
 
 bool audio_es8311_is_ready(void)   { return s_ready; }
+bool audio_es8311_mic_ready(void)  { return s_mic_ok; }
 bool audio_es8311_is_playing(void) { return s_playing; }
-
-void audio_es8311_play(sophia_sfx_t sfx)
-{
-    if (!s_ready || !s_sfx_q) return;
-    xQueueSend(s_sfx_q, &sfx, 0);
-}
+int  audio_es8311_get_level(void)  { return s_out_level; }

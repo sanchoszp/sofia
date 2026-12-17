@@ -1,5 +1,6 @@
 #include "net_hub.h"
 #include "sophia_config.h"
+#include "sd_storage.h"
 #include "audio_es8311.h"
 
 #include <string.h>
@@ -30,6 +31,7 @@ static sophia_state_t s_state;
 static QueueHandle_t s_action_q = NULL;
 static bool s_prev_alert = false;
 static char *s_resp_buf = NULL;
+static int s_skin_idx = 0;
 
 typedef struct {
     bool is_pet;
@@ -64,6 +66,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         xSemaphoreTake(s_state_mux, portMAX_DELAY);
         s_state.wifi_connected = false;
         s_state.hub_online = false;
+        s_state.ws_online = false;
         snprintf(s_state.status_note, sizeof(s_state.status_note), "Wi-Fi reconnecting...");
         xSemaphoreGive(s_state_mux);
         esp_wifi_connect();
@@ -130,6 +133,7 @@ static esp_err_t http_ev_handler(esp_http_client_event_t *evt)
 
 static void poll_hub_once(void)
 {
+    const sophia_runtime_cfg_t *rcfg = sd_storage_get_cfg();
     if (!s_resp_buf) {
         s_resp_buf = (char *)heap_caps_malloc(HUB_RESP_BUF_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (!s_resp_buf) {
@@ -141,8 +145,8 @@ static void poll_hub_once(void)
     http_buf_t hb = { .buf = s_resp_buf, .len = 0, .cap = HUB_RESP_BUF_CAP };
     s_resp_buf[0] = '\0';
 
-    char url[128];
-    snprintf(url, sizeof(url), "http://%s:%d/api/status", SOPHIA_HUB_HOST, SOPHIA_HUB_PORT);
+    char url[160];
+    snprintf(url, sizeof(url), "http://%s:%d/api/status", rcfg->hub_host, rcfg->hub_port);
 
     esp_http_client_config_t cfg = {
         .url = url,
@@ -164,7 +168,7 @@ static void poll_hub_once(void)
         xSemaphoreTake(s_state_mux, portMAX_DELAY);
         s_state.hub_online = false;
         snprintf(s_state.status_note, sizeof(s_state.status_note),
-                 "Hub offline (%s:%d)", SOPHIA_HUB_HOST, SOPHIA_HUB_PORT);
+                 "Hub offline (%s:%d)", rcfg->hub_host, rcfg->hub_port);
         xSemaphoreGive(s_state_mux);
         return;
     }
@@ -227,8 +231,14 @@ static void poll_hub_once(void)
     now_alert = cJSON_IsTrue(active);
     s_state.air_alert = now_alert;
 
-    snprintf(s_state.status_note, sizeof(s_state.status_note),
-             now_alert ? "AIR RAID ALERT ACTIVE" : "Hub linked | Live sync");
+    if (now_alert) {
+        snprintf(s_state.status_note, sizeof(s_state.status_note), "AIR RAID ALERT ACTIVE");
+    } else if (s_state.ws_online) {
+        snprintf(s_state.status_note, sizeof(s_state.status_note),
+                 "Voice WS OK | Mood: %s", s_state.emotion);
+    } else {
+        snprintf(s_state.status_note, sizeof(s_state.status_note), "Hub linked | Live sync");
+    }
     xSemaphoreGive(s_state_mux);
 
     if (now_alert && !s_prev_alert) {
@@ -241,14 +251,15 @@ static void poll_hub_once(void)
 
 static void post_hub_cmd(const hub_cmd_t *cmd)
 {
-    char url[128];
+    const sophia_runtime_cfg_t *rcfg = sd_storage_get_cfg();
+    char url[160];
     char body[96];
 
     if (cmd->is_pet) {
-        snprintf(url, sizeof(url), "http://%s:%d/api/pet/interact", SOPHIA_HUB_HOST, SOPHIA_HUB_PORT);
+        snprintf(url, sizeof(url), "http://%s:%d/api/pet/interact", rcfg->hub_host, rcfg->hub_port);
         snprintf(body, sizeof(body), "{\"type\":\"pet\",\"source\":\"esp32p4\"}");
     } else {
-        snprintf(url, sizeof(url), "http://%s:%d/api/living_core/action", SOPHIA_HUB_HOST, SOPHIA_HUB_PORT);
+        snprintf(url, sizeof(url), "http://%s:%d/api/living_core/action", rcfg->hub_host, rcfg->hub_port);
         snprintf(body, sizeof(body), "{\"action\":\"%s\"}", cmd->action);
     }
 
@@ -297,6 +308,8 @@ static void hub_worker_task(void *arg)
 
 esp_err_t net_hub_start(void)
 {
+    const sophia_runtime_cfg_t *rcfg = sd_storage_get_cfg();
+
     s_state_mux = xSemaphoreCreateMutex();
     s_action_q  = xQueueCreate(8, sizeof(hub_cmd_t));
 
@@ -305,6 +318,10 @@ esp_err_t net_hub_start(void)
     s_state.oxytocin = 70;
     s_state.stress   = 14;
     s_state.boredom  = 18;
+    snprintf(s_state.voice_state, sizeof(s_state.voice_state), "idle");
+    snprintf(s_state.emotion, sizeof(s_state.emotion), "neutral");
+    snprintf(s_state.active_skin, sizeof(s_state.active_skin), "%s",
+             (rcfg && rcfg->default_skin[0]) ? rcfg->default_skin : "base");
     snprintf(s_state.routine, sizeof(s_state.routine), "standby");
     snprintf(s_state.user_location, sizeof(s_state.user_location), "home");
     snprintf(s_state.user_mood, sizeof(s_state.user_mood), "calm");
@@ -324,8 +341,8 @@ esp_err_t net_hub_start(void)
         IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL, NULL));
 
     wifi_config_t wifi_cfg = { 0 };
-    strncpy((char *)wifi_cfg.sta.ssid, SOPHIA_WIFI_SSID, sizeof(wifi_cfg.sta.ssid) - 1);
-    strncpy((char *)wifi_cfg.sta.password, SOPHIA_WIFI_PASS, sizeof(wifi_cfg.sta.password) - 1);
+    strncpy((char *)wifi_cfg.sta.ssid, rcfg->wifi_ssid, sizeof(wifi_cfg.sta.ssid) - 1);
+    strncpy((char *)wifi_cfg.sta.password, rcfg->wifi_pass, sizeof(wifi_cfg.sta.password) - 1);
     wifi_cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
@@ -356,7 +373,7 @@ void net_hub_send_action(const char *action_name)
     } else if (strcmp(action_name, "soothe") == 0) {
         audio_es8311_play(SOPHIA_SFX_SOOTHE);
     } else {
-        audio_es8311_play(SOPHIA_SFX_TAP);
+        audio_es8311_play(SOPHIA_SFX_WAKE);
     }
 }
 
@@ -371,4 +388,121 @@ void net_hub_send_pet(void)
     audio_es8311_play(SOPHIA_SFX_PET);
     hub_cmd_t cmd = { .is_pet = true, .action = "" };
     xQueueSend(s_action_q, &cmd, 0);
+}
+
+void net_hub_trigger_poll(void)
+{
+    if (!s_action_q) return;
+    hub_cmd_t cmd = { .is_pet = false, .action = "" };
+    xQueueSend(s_action_q, &cmd, 0);
+}
+
+void net_hub_cycle_skin(void)
+{
+    static const char *k_flash_skins[3] = { "base", "cozy", "cyber" };
+    int sd_cnt = sd_storage_skin_count();
+    const char *next = NULL;
+
+    if (sd_cnt > 0) {
+        s_skin_idx = (s_skin_idx + 1) % sd_cnt;
+        next = sd_storage_skin_name(s_skin_idx);
+    } else {
+        s_skin_idx = (s_skin_idx + 1) % 3;
+        next = k_flash_skins[s_skin_idx];
+    }
+
+    if (next && next[0]) {
+        net_hub_set_skin(next);
+        audio_es8311_play(SOPHIA_SFX_CAM);
+    }
+}
+
+/* ---- Thread-safe WebSocket state setters ---- */
+
+void net_hub_set_ws_online(bool online)
+{
+    if (!s_state_mux) return;
+    xSemaphoreTake(s_state_mux, portMAX_DELAY);
+    s_state.ws_online = online;
+    if (online) s_state.hub_online = true;
+    xSemaphoreGive(s_state_mux);
+}
+
+void net_hub_set_voice_state(const char *state)
+{
+    if (!s_state_mux || !state) return;
+    xSemaphoreTake(s_state_mux, portMAX_DELAY);
+    copy_ascii_clean(s_state.voice_state, sizeof(s_state.voice_state), state, "idle");
+    xSemaphoreGive(s_state_mux);
+}
+
+void net_hub_set_emotion(const char *emotion)
+{
+    if (!s_state_mux || !emotion) return;
+    xSemaphoreTake(s_state_mux, portMAX_DELAY);
+    copy_ascii_clean(s_state.emotion, sizeof(s_state.emotion), emotion, "neutral");
+    xSemaphoreGive(s_state_mux);
+}
+
+void net_hub_set_activity(const char *activity)
+{
+    if (!s_state_mux || !activity) return;
+    xSemaphoreTake(s_state_mux, portMAX_DELAY);
+    copy_ascii_clean(s_state.routine, sizeof(s_state.routine), activity, "active");
+    xSemaphoreGive(s_state_mux);
+}
+
+void net_hub_set_skin(const char *skin)
+{
+    if (!s_state_mux || !skin) return;
+    xSemaphoreTake(s_state_mux, portMAX_DELAY);
+    copy_ascii_clean(s_state.active_skin, sizeof(s_state.active_skin), skin, "base");
+    xSemaphoreGive(s_state_mux);
+}
+
+void net_hub_set_alert(bool active, const char *region)
+{
+    if (!s_state_mux) return;
+    xSemaphoreTake(s_state_mux, portMAX_DELAY);
+    s_state.air_alert = active;
+    if (active) {
+        snprintf(s_state.status_note, sizeof(s_state.status_note),
+                 "AIR RAID ALERT: %s", region ? region : "Zaporizhzhia");
+    }
+    xSemaphoreGive(s_state_mux);
+}
+
+void net_hub_set_weather(const char *weather_line)
+{
+    if (!s_state_mux || !weather_line) return;
+    xSemaphoreTake(s_state_mux, portMAX_DELAY);
+    copy_ascii_clean(s_state.weather_line, sizeof(s_state.weather_line), weather_line, "-- C");
+    xSemaphoreGive(s_state_mux);
+}
+
+void net_hub_set_pc_music(bool playing)
+{
+    if (!s_state_mux) return;
+    xSemaphoreTake(s_state_mux, portMAX_DELAY);
+    s_state.pc_music = playing;
+    xSemaphoreGive(s_state_mux);
+}
+
+void net_hub_trigger_tg_flash(void)
+{
+    if (!s_state_mux) return;
+    xSemaphoreTake(s_state_mux, portMAX_DELAY);
+    s_state.tg_flash_until_ms = (esp_timer_get_time() / 1000) + 3000;
+    xSemaphoreGive(s_state_mux);
+}
+
+void net_hub_set_dj_frame(uint8_t beat, uint8_t energy, const uint8_t bands[12])
+{
+    if (!s_state_mux || !bands) return;
+    xSemaphoreTake(s_state_mux, portMAX_DELAY);
+    s_state.dj_beat = beat;
+    s_state.dj_energy = energy;
+    memcpy(s_state.dj_bands, bands, 12);
+    s_state.dj_last_ms = esp_timer_get_time() / 1000;
+    xSemaphoreGive(s_state_mux);
 }

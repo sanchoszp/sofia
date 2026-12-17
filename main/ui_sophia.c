@@ -1,12 +1,16 @@
 #include "ui_sophia.h"
 #include "sophia_portraits.h"
+#include "sd_storage.h"
+#include "anim_player.h"
 #include "net_hub.h"
+#include "ws_aikoder.h"
 #include "audio_es8311.h"
 #include "camera_ov02c10.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include "esp_timer.h"
 
@@ -24,7 +28,7 @@
 #define COL_TEXT       lv_color_hex(0xECF4FF)
 #define COL_MUTED      lv_color_hex(0x7B8FB2)
 
-#define NUM_EQ_BARS    9
+#define NUM_EQ_BARS    12
 #define NUM_SPARKS     4
 
 typedef struct {
@@ -34,10 +38,16 @@ typedef struct {
     lv_obj_t *lbl_status;
     lv_obj_t *lbl_hw_badges;
 
-    /* Real Sophia Portrait Stage */
+    /* Real Sophia Portrait / 25fps Video / Live Camera Stage */
     lv_obj_t *portrait_frame;
     lv_obj_t *portrait_img;
     const lv_image_dsc_t *cur_portrait;
+    char cur_skin_name[32];
+    uint32_t last_anim_seq;
+    uint32_t last_cam_seq;
+    int64_t  skin_hold_until_ms;
+    int64_t  coffee_anim_until_ms;
+
     lv_obj_t *eq_bars[NUM_EQ_BARS];
     lv_obj_t *sparks[NUM_SPARKS];
 
@@ -57,6 +67,10 @@ typedef struct {
     /* Watch & presence */
     lv_obj_t *lbl_vitals;
     lv_obj_t *lbl_presence;
+
+    /* Primary TALK button */
+    lv_obj_t *btn_talk;
+    lv_obj_t *lbl_talk;
 
     /* Animation state (25 FPS -> 40ms/frame) */
     uint32_t frame;
@@ -112,18 +126,29 @@ static void btn_action_cb(lv_event_t *e)
     const char *act = (const char *)lv_event_get_user_data(e);
     if (!act) return;
 
-    if (act[0] == 'P') {
-        net_hub_send_pet();
-    } else if (act[0] == 'C' && act[1] == 'A') {
+    int64_t now_ms = esp_timer_get_time() / 1000;
+    if (strcmp(act, "TALK") == 0) {
+        s_ui.skin_hold_until_ms = 0;
+        ws_aikoder_toggle_talk();
+    } else if (strcmp(act, "SKIN") == 0) {
+        s_ui.skin_hold_until_ms = now_ms + 15000;
+        s_ui.cur_skin_name[0] = '\0'; /* force reload */
+        net_hub_cycle_skin();
+    } else if (strcmp(act, "CAM") == 0) {
         camera_ov02c10_toggle_watch();
         audio_es8311_play(SOPHIA_SFX_CAM);
     } else {
+        if (strcmp(act, "coffee") == 0) {
+            s_ui.coffee_anim_until_ms = now_ms + 15000;
+            s_ui.skin_hold_until_ms = 0;
+        }
         net_hub_send_action(act);
     }
 }
 
-static void make_action_btn(lv_obj_t *parent, int x, int y, int w, int h,
-                            const char *title, lv_color_t accent, const char *user_data)
+static lv_obj_t *make_action_btn(lv_obj_t *parent, int x, int y, int w, int h,
+                                 const char *title, lv_color_t accent,
+                                 const char *user_data, lv_obj_t **out_lbl)
 {
     lv_obj_t *btn = lv_button_create(parent);
     lv_obj_set_pos(btn, x, y);
@@ -140,25 +165,27 @@ static void make_action_btn(lv_obj_t *parent, int x, int y, int w, int h,
     lv_obj_set_style_text_color(lbl, COL_TEXT, 0);
     lv_obj_set_style_text_font(lbl, &lv_font_montserrat_16, 0);
     lv_obj_center(lbl);
+    if (out_lbl) *out_lbl = lbl;
+    return btn;
 }
 
 static void face_tap_cb(lv_event_t *e)
 {
     (void)e;
+    s_ui.skin_hold_until_ms = 0;
     net_hub_send_pet();
 }
 
-static const lv_image_dsc_t *pick_sophia_portrait(const sophia_state_t *st, bool petted)
+static const lv_image_dsc_t *pick_flash_portrait(const char *skin_name)
 {
-    if (petted || st->oxytocin >= 85 ||
-        strstr(st->routine, "cozy") || strstr(st->routine, "rest") ||
-        strstr(st->routine, "sleep") || strstr(st->routine, "relax")) {
-        return &sophia_img_cozy;
-    }
-    if (strstr(st->routine, "coffee") || strstr(st->routine, "work") ||
-        strstr(st->routine, "cyber") || strstr(st->routine, "drone") ||
-        st->energy >= 88) {
-        return &sophia_img_cyber;
+    if (skin_name) {
+        if (strcasecmp(skin_name, "cozy") == 0 || strcasecmp(skin_name, "bedroom") == 0 ||
+            strcasecmp(skin_name, "flirt") == 0) {
+            return &sophia_img_cozy;
+        }
+        if (strcasecmp(skin_name, "cyber") == 0 || strcasecmp(skin_name, "balcony") == 0) {
+            return &sophia_img_cyber;
+        }
     }
     return &sophia_img_base;
 }
@@ -172,70 +199,172 @@ static void ui_anim_cb(lv_timer_t *t)
     sophia_state_t st;
     net_hub_get_state(&st);
 
-    bool petted  = (now_ms < st.pet_until_ms);
-    bool talking = audio_es8311_is_playing();
-    bool cam_on  = camera_ov02c10_is_watching();
+    bool petted    = (now_ms < st.pet_until_ms);
+    bool tg_flash  = (now_ms < st.tg_flash_until_ms);
+    bool listening = (strcmp(st.voice_state, "listening") == 0);
+    bool thinking  = (strcmp(st.voice_state, "thinking") == 0);
+    bool speaking  = (strcmp(st.voice_state, "speaking") == 0) ||
+                     (audio_es8311_is_playing() && !st.pc_music);
+    bool dj_active = (st.dj_energy > 0) && ((now_ms - st.dj_last_ms) < 1200);
+    bool music_fun = (dj_active || st.pc_music) && !speaking && !listening;
+    bool cam_on    = camera_ov02c10_is_watching();
+    int  voice_lvl = audio_es8311_get_level();
 
-    /* 1. Dynamic portrait selection (Base / Cozy / Cyber) */
-    const lv_image_dsc_t *want_img = pick_sophia_portrait(&st, petted);
-    if (want_img != s_ui.cur_portrait) {
-        s_ui.cur_portrait = want_img;
-        lv_image_set_src(s_ui.portrait_img, want_img);
+    /* 1. Portrait Stage Priority: Live Camera > Static Skin Hold > 25fps MJPEG Anim > Static Fallback */
+    bool hold_skin = (now_ms < s_ui.skin_hold_until_ms) && !speaking && !listening && !music_fun;
+    anim_player_set_paused(cam_on || hold_skin);
+
+    if (cam_on) {
+        uint32_t cseq = 0;
+        const lv_image_dsc_t *cam_dsc = camera_ov02c10_get_preview(&cseq);
+        if (cam_dsc && cseq != s_ui.last_cam_seq) {
+            s_ui.last_cam_seq = cseq;
+            s_ui.cur_portrait = cam_dsc;
+            lv_image_set_src(s_ui.portrait_img, cam_dsc);
+            lv_obj_invalidate(s_ui.portrait_img);
+        }
+    } else if (!hold_skin) {
+        /* Choose active 25fps MJPEG clip for Sophia's current state */
+        const char *clip = "idle";
+        if (speaking) {
+            clip = "speaking";
+        } else if (music_fun) {
+            clip = "dance";
+        } else if (listening) {
+            clip = "listening";
+        } else if (now_ms < s_ui.coffee_anim_until_ms || strstr(st.routine, "coffee")) {
+            clip = "coffee";
+        } else if (petted || st.oxytocin >= 85 ||
+                   strstr(st.routine, "cozy") || strstr(st.routine, "rest") ||
+                   strstr(st.routine, "sleep") || strstr(st.routine, "bath")) {
+            clip = "cozy";
+        }
+        anim_player_set_state(clip, st.dj_beat, st.dj_energy);
+
+        uint32_t aseq = 0;
+        const lv_image_dsc_t *anim_dsc = anim_player_get_frame(&aseq);
+        if (anim_dsc) {
+            if (aseq != s_ui.last_anim_seq || s_ui.cur_portrait != anim_dsc) {
+                s_ui.last_anim_seq = aseq;
+                s_ui.cur_portrait = anim_dsc;
+                lv_image_set_src(s_ui.portrait_img, anim_dsc);
+                lv_obj_invalidate(s_ui.portrait_img);
+            }
+        } else {
+            /* Fallback to static microSD skin or flash portrait */
+            const char *want_skin = st.active_skin[0] ? st.active_skin : "base";
+            if (strcmp(want_skin, s_ui.cur_skin_name) != 0) {
+                snprintf(s_ui.cur_skin_name, sizeof(s_ui.cur_skin_name), "%s", want_skin);
+                const lv_image_dsc_t *sd_dsc = sd_storage_load_skin(want_skin);
+                const lv_image_dsc_t *final_dsc = sd_dsc ? sd_dsc : pick_flash_portrait(want_skin);
+                s_ui.cur_portrait = final_dsc;
+                lv_image_set_src(s_ui.portrait_img, final_dsc);
+                lv_obj_invalidate(s_ui.portrait_img);
+            }
+        }
+    } else {
+        /* User tapped SKIN: show requested static skin */
+        const char *want_skin = st.active_skin[0] ? st.active_skin : "base";
+        if (strcmp(want_skin, s_ui.cur_skin_name) != 0) {
+            snprintf(s_ui.cur_skin_name, sizeof(s_ui.cur_skin_name), "%s", want_skin);
+            const lv_image_dsc_t *sd_dsc = sd_storage_load_skin(want_skin);
+            const lv_image_dsc_t *final_dsc = sd_dsc ? sd_dsc : pick_flash_portrait(want_skin);
+            s_ui.cur_portrait = final_dsc;
+            lv_image_set_src(s_ui.portrait_img, final_dsc);
+            lv_obj_invalidate(s_ui.portrait_img);
+        }
     }
 
-    /* 2. Breathing neon portrait border */
-    float breath = 0.5f + 0.5f * sinf((float)s_ui.frame * 0.08f);
+    /* 2. Breathing / Beat-Synced Neon Portrait Border */
+    float breath = 0.5f + 0.5f * sinf((float)s_ui.frame * (music_fun ? 0.28f : 0.08f));
     lv_color_t accent = COL_CYAN;
     if (st.air_alert) {
         accent = ((s_ui.frame / 6) % 2 == 0) ? COL_RED : COL_AMBER;
-    } else if (petted) {
-        accent = COL_MAGENTA;
     } else if (cam_on) {
         accent = COL_GREEN;
+    } else if (speaking) {
+        accent = COL_MAGENTA;
+    } else if (music_fun) {
+        int cyc = (s_ui.frame / 8) % 3;
+        accent = (cyc == 0) ? COL_MAGENTA : ((cyc == 1) ? COL_CYAN : COL_GOLD);
+    } else if (listening) {
+        accent = COL_GREEN;
+    } else if (thinking) {
+        accent = COL_GOLD;
+    } else if (tg_flash) {
+        accent = COL_CYAN;
+    } else if (petted) {
+        accent = COL_MAGENTA;
     } else if (st.stress >= 60) {
         accent = COL_AMBER;
     }
 
+    int opa_val = 165 + (int)(breath * 90.0f);
+    if (music_fun && st.dj_beat > 120) opa_val = 255;
     lv_obj_set_style_border_color(s_ui.portrait_frame, accent, 0);
-    lv_obj_set_style_border_opa(s_ui.portrait_frame,
-                                (lv_opa_t)(165 + (int)(breath * 90.0f)), 0);
+    lv_obj_set_style_border_opa(s_ui.portrait_frame, (lv_opa_t)opa_val, 0);
 
-    /* 3. Floating sparkles when petted or high oxytocin */
-    bool show_sparks = petted || (st.oxytocin >= 82);
+    /* 3. Floating Sparkles when dancing to music, petted, loving, or high oxytocin */
+    bool show_sparks = !cam_on && (music_fun || petted || (st.oxytocin >= 82) ||
+                                   (strcmp(st.emotion, "loving") == 0));
     for (int i = 0; i < NUM_SPARKS; i++) {
         if (show_sparks) {
             lv_obj_clear_flag(s_ui.sparks[i], LV_OBJ_FLAG_HIDDEN);
-            float ph = (float)s_ui.frame * 0.14f + (float)i * 1.6f;
-            int sx = 24 + i * 86 + (int)(sinf(ph) * 14.0f);
-            int sy = 26 + (int)((1.0f - fmodf(ph * 0.35f, 1.0f)) * 90.0f);
+            float spd = music_fun ? 0.24f : 0.14f;
+            float ph = (float)s_ui.frame * spd + (float)i * 1.6f;
+            int sx = 24 + i * 86 + (int)(sinf(ph) * (music_fun ? 22.0f : 14.0f));
+            int sy = 20 + (int)((1.0f - fmodf(ph * 0.35f, 1.0f)) * 110.0f);
             lv_obj_set_pos(s_ui.sparks[i], sx, sy);
-            lv_obj_set_style_text_color(s_ui.sparks[i], petted ? COL_MAGENTA : COL_GOLD, 0);
+            lv_color_t sp_col = music_fun ? ((i % 2 == 0) ? COL_CYAN : COL_MAGENTA)
+                                          : (petted ? COL_MAGENTA : COL_GOLD);
+            lv_obj_set_style_text_color(s_ui.sparks[i], sp_col, 0);
         } else {
             lv_obj_add_flag(s_ui.sparks[i], LV_OBJ_FLAG_HIDDEN);
         }
     }
 
-    /* 4. Live Voice / Audio Equalizer Wave below portrait */
+    /* 4. 12-band Live Equalizer (DJ WASAPI spectrum / Sophia Voice / Mic / Ambient) */
     for (int i = 0; i < NUM_EQ_BARS; i++) {
         int h = 6;
-        if (talking) {
-            float w = 0.5f + 0.5f * sinf((float)s_ui.frame * 0.55f + (float)i * 0.9f);
-            h = 8 + (int)(w * 20.0f);
-        } else if (petted) {
-            float w = 0.5f + 0.5f * sinf((float)s_ui.frame * 0.25f + (float)i * 0.7f);
-            h = 6 + (int)(w * 12.0f);
+        lv_color_t bar_col = accent;
+        if (dj_active) {
+            h = 6 + ((int)st.dj_bands[i] * 24) / 255;
+            bar_col = (i < 4) ? COL_MAGENTA : ((i < 8) ? COL_CYAN : COL_GREEN);
+        } else if (speaking) {
+            float w = 0.45f + 0.55f * sinf((float)s_ui.frame * 0.55f + (float)i * 0.85f);
+            float scale = (voice_lvl > 5) ? ((float)voice_lvl / 100.0f) : 0.65f;
+            h = 7 + (int)(w * scale * 24.0f);
+            bar_col = COL_MAGENTA;
+        } else if (listening) {
+            float w = 0.5f + 0.5f * sinf((float)s_ui.frame * 0.30f + (float)i * 0.65f);
+            h = 6 + (int)(w * 16.0f);
+            bar_col = COL_GREEN;
+        } else if (st.pc_music) {
+            float w = 0.5f + 0.5f * sinf((float)s_ui.frame * 0.35f + (float)i * 0.75f);
+            h = 8 + (int)(w * 18.0f);
+            bar_col = (i % 2 == 0) ? COL_MAGENTA : COL_CYAN;
         } else {
-            float w = 0.5f + 0.5f * sinf((float)s_ui.frame * 0.10f + (float)i * 0.6f);
-            h = 5 + (int)(w * 6.0f);
+            float w = 0.5f + 0.5f * sinf((float)s_ui.frame * 0.10f + (float)i * 0.55f);
+            h = 5 + (int)(w * 5.0f);
         }
         lv_obj_set_size(s_ui.eq_bars[i], 10, h);
-        lv_obj_set_y(s_ui.eq_bars[i], 378 - h / 2);
-        lv_obj_set_style_bg_color(s_ui.eq_bars[i], talking ? COL_MAGENTA : accent, 0);
+        lv_obj_set_y(s_ui.eq_bars[i], 376 - h / 2);
+        lv_obj_set_style_bg_color(s_ui.eq_bars[i], bar_col, 0);
     }
 
-    /* 5. Update telemetry & clock every 10 frames (~400ms) */
+    /* 5. Update telemetry, TALK button, & clock every 10 frames (~400ms) */
     if ((s_ui.frame % 10) != 0) {
         return;
+    }
+
+    if (listening || speaking || thinking) {
+        lv_label_set_text(s_ui.lbl_talk, "STOP");
+        lv_obj_set_style_bg_color(s_ui.btn_talk, lv_color_hex(0x3D1229), 0);
+        lv_obj_set_style_border_color(s_ui.btn_talk, COL_RED, 0);
+    } else {
+        lv_label_set_text(s_ui.lbl_talk, "TALK");
+        lv_obj_set_style_bg_color(s_ui.btn_talk, lv_color_hex(0x162238), 0);
+        lv_obj_set_style_border_color(s_ui.btn_talk, COL_MAGENTA, 0);
     }
 
     time_t now_t = time(NULL);
@@ -255,6 +384,24 @@ static void ui_anim_cb(lv_timer_t *t)
     if (st.air_alert) {
         pill_txt = "ALERT!";
         pill_col = COL_RED;
+    } else if (cam_on) {
+        pill_txt = "CAM LIVE";
+        pill_col = COL_GREEN;
+    } else if (listening) {
+        pill_txt = "LISTEN";
+        pill_col = COL_GREEN;
+    } else if (speaking) {
+        pill_txt = "SPEAK";
+        pill_col = COL_MAGENTA;
+    } else if (thinking) {
+        pill_txt = "THINK";
+        pill_col = COL_GOLD;
+    } else if (music_fun) {
+        pill_txt = "PARTY";
+        pill_col = COL_MAGENTA;
+    } else if (st.ws_online) {
+        pill_txt = "AIKODER";
+        pill_col = COL_GREEN;
     } else if (st.hub_online) {
         pill_txt = "ONLINE";
         pill_col = COL_GREEN;
@@ -266,14 +413,17 @@ static void ui_anim_cb(lv_timer_t *t)
     lv_obj_set_style_border_color(s_ui.pill_status, pill_col, 0);
     lv_obj_set_style_text_color(s_ui.lbl_status, pill_col, 0);
 
-    char hw[48];
-    snprintf(hw, sizeof(hw), "SND:%s  CAM:%s",
-             audio_es8311_is_ready() ? "OK" : "--",
-             camera_ov02c10_is_ready() ? (cam_on ? "LIVE" : "OV02") : "--");
+    char hw[64];
+    snprintf(hw, sizeof(hw), "SD:%s WS:%s CAM:%s",
+             sd_storage_is_mounted() ? (anim_player_is_active() ? "25F" : "OK") : "--",
+             st.ws_online ? "OK" : "--",
+             camera_ov02c10_is_ready() ? (cam_on ? "LIVE" : "OK") : "--");
     lv_label_set_text(s_ui.lbl_hw_badges, hw);
 
-    char rt[64];
-    snprintf(rt, sizeof(rt), "ROUTINE: %s", st.routine);
+    char rt[80];
+    snprintf(rt, sizeof(rt), "%s | %s",
+             music_fun ? "dancing to music" : st.routine,
+             cam_on ? "OV02C10" : st.active_skin);
     lv_label_set_text(s_ui.lbl_routine, rt);
     lv_label_set_text(s_ui.lbl_note, st.status_note);
 
@@ -298,7 +448,7 @@ static void ui_anim_cb(lv_timer_t *t)
     lv_label_set_text(s_ui.lbl_vitals, vit);
 
     char pres[128];
-    snprintf(pres, sizeof(pres), "Sasha: %s   |   Mood: %s", st.user_location, st.user_mood);
+    snprintf(pres, sizeof(pres), "Sasha: %s   |   Emotion: %s", st.user_location, st.emotion);
     lv_label_set_text(s_ui.lbl_presence, pres);
 }
 
@@ -322,8 +472,8 @@ void ui_sophia_init(lv_display_t *disp)
     lv_obj_set_pos(title, 18, 16);
 
     s_ui.pill_status = lv_obj_create(hdr);
-    lv_obj_set_pos(s_ui.pill_status, 252, 13);
-    lv_obj_set_size(s_ui.pill_status, 108, 34);
+    lv_obj_set_pos(s_ui.pill_status, 248, 13);
+    lv_obj_set_size(s_ui.pill_status, 112, 34);
     lv_obj_set_style_bg_color(s_ui.pill_status, COL_BG, 0);
     lv_obj_set_style_border_color(s_ui.pill_status, COL_AMBER, 0);
     lv_obj_set_style_border_width(s_ui.pill_status, 2, 0);
@@ -339,13 +489,13 @@ void ui_sophia_init(lv_display_t *disp)
     lv_label_set_text(s_ui.lbl_weather, "-- C | Zaporizhzhia");
     lv_obj_set_style_text_color(s_ui.lbl_weather, COL_TEXT, 0);
     lv_obj_set_style_text_font(s_ui.lbl_weather, &lv_font_montserrat_20, 0);
-    lv_obj_set_pos(s_ui.lbl_weather, 384, 18);
+    lv_obj_set_pos(s_ui.lbl_weather, 376, 18);
 
     s_ui.lbl_hw_badges = lv_label_create(hdr);
-    lv_label_set_text(s_ui.lbl_hw_badges, "SND:--  CAM:--");
+    lv_label_set_text(s_ui.lbl_hw_badges, "SD:-- WS:-- CAM:--");
     lv_obj_set_style_text_color(s_ui.lbl_hw_badges, COL_MUTED, 0);
     lv_obj_set_style_text_font(s_ui.lbl_hw_badges, &lv_font_montserrat_14, 0);
-    lv_obj_set_pos(s_ui.lbl_hw_badges, 650, 22);
+    lv_obj_set_pos(s_ui.lbl_hw_badges, 640, 22);
 
     s_ui.lbl_clock = lv_label_create(hdr);
     lv_label_set_text(s_ui.lbl_clock, "--:--");
@@ -353,7 +503,7 @@ void ui_sophia_init(lv_display_t *disp)
     lv_obj_set_style_text_font(s_ui.lbl_clock, &lv_font_montserrat_36, 0);
     lv_obj_set_pos(s_ui.lbl_clock, 868, 10);
 
-    /* Left Panel: Real Sophia Portrait Stage (420 x 500) */
+    /* Left Panel: Real Sophia 25fps Animation & Live Camera Stage (420 x 500) */
     lv_obj_t *left = make_card(scr, 16, 86, 420, 500);
     lv_obj_set_style_pad_all(left, 12, 0);
     lv_obj_add_event_cb(left, face_tap_cb, LV_EVENT_CLICKED, NULL);
@@ -372,12 +522,17 @@ void ui_sophia_init(lv_display_t *disp)
     lv_obj_clear_flag(s_ui.portrait_frame, LV_OBJ_FLAG_CLICKABLE);
 
     s_ui.portrait_img = lv_image_create(s_ui.portrait_frame);
-    lv_image_set_src(s_ui.portrait_img, &sophia_img_base);
-    s_ui.cur_portrait = &sophia_img_base;
+    const sophia_runtime_cfg_t *rcfg = sd_storage_get_cfg();
+    const char *init_skin = (rcfg && rcfg->default_skin[0]) ? rcfg->default_skin : "base";
+    const lv_image_dsc_t *init_dsc = sd_storage_load_skin(init_skin);
+    if (!init_dsc) init_dsc = &sophia_img_base;
+    lv_image_set_src(s_ui.portrait_img, init_dsc);
+    s_ui.cur_portrait = init_dsc;
+    snprintf(s_ui.cur_skin_name, sizeof(s_ui.cur_skin_name), "%s", init_skin);
     lv_obj_center(s_ui.portrait_img);
     lv_obj_clear_flag(s_ui.portrait_img, LV_OBJ_FLAG_CLICKABLE);
 
-    /* Floating Sparkles over portrait on pet / high oxytocin */
+    /* Floating Sparkles over portrait when dancing / petted / high oxytocin */
     const char *spark_glyphs[NUM_SPARKS] = { "*", "+", "*", "+" };
     for (int i = 0; i < NUM_SPARKS; i++) {
         lv_obj_t *sp = lv_label_create(s_ui.portrait_frame);
@@ -388,11 +543,11 @@ void ui_sophia_init(lv_display_t *disp)
         s_ui.sparks[i] = sp;
     }
 
-    /* 9-bar Neon Voice Equalizer Wave under portrait */
+    /* 12-bar Neon Voice & DJ Equalizer Wave under portrait */
     for (int i = 0; i < NUM_EQ_BARS; i++) {
         lv_obj_t *b = lv_obj_create(left);
         lv_obj_set_size(b, 10, 8);
-        lv_obj_set_pos(b, 114 + i * 18, 374);
+        lv_obj_set_pos(b, 86 + i * 18, 372);
         lv_obj_set_style_radius(b, 5, 0);
         lv_obj_set_style_bg_color(b, COL_CYAN, 0);
         lv_obj_set_style_border_width(b, 0, 0);
@@ -401,13 +556,13 @@ void ui_sophia_init(lv_display_t *disp)
     }
 
     s_ui.lbl_routine = lv_label_create(left);
-    lv_label_set_text(s_ui.lbl_routine, "ROUTINE: standby");
+    lv_label_set_text(s_ui.lbl_routine, "standby | base");
     lv_obj_set_style_text_color(s_ui.lbl_routine, COL_CYAN, 0);
     lv_obj_set_style_text_font(s_ui.lbl_routine, &lv_font_montserrat_20, 0);
     lv_obj_set_pos(s_ui.lbl_routine, 16, 404);
 
     s_ui.lbl_note = lv_label_create(left);
-    lv_label_set_text(s_ui.lbl_note, "Tap Sophia to pet her");
+    lv_label_set_text(s_ui.lbl_note, "Tap Sophia to pet | TALK for voice");
     lv_obj_set_style_text_color(s_ui.lbl_note, COL_MUTED, 0);
     lv_obj_set_style_text_font(s_ui.lbl_note, &lv_font_montserrat_16, 0);
     lv_obj_set_pos(s_ui.lbl_note, 16, 438);
@@ -442,17 +597,18 @@ void ui_sophia_init(lv_display_t *disp)
     lv_obj_set_pos(s_ui.lbl_vitals, 0, 34);
 
     s_ui.lbl_presence = lv_label_create(watch);
-    lv_label_set_text(s_ui.lbl_presence, "Sasha: home   |   Mood: calm");
+    lv_label_set_text(s_ui.lbl_presence, "Sasha: home   |   Emotion: neutral");
     lv_obj_set_style_text_color(s_ui.lbl_presence, COL_MUTED, 0);
     lv_obj_set_style_text_font(s_ui.lbl_presence, &lv_font_montserrat_16, 0);
     lv_obj_set_pos(s_ui.lbl_presence, 0, 68);
 
-    /* Right Bottom Card: 4 Big Touch Action Buttons (556 x 128) */
+    /* Right Bottom Card: 5 Touch Action Buttons (556 x 128, inner 528) */
     lv_obj_t *acts = make_card(scr, 452, 458, 556, 128);
-    make_action_btn(acts, 0,   14, 122, 72, "COFFEE", COL_AMBER,   "coffee");
-    make_action_btn(acts, 134, 14, 122, 72, "SOOTHE", COL_CYAN,    "soothe");
-    make_action_btn(acts, 268, 14, 122, 72, "PET",    COL_MAGENTA, "PET");
-    make_action_btn(acts, 402, 14, 122, 72, "CAM",    COL_GREEN,   "CAM");
+    s_ui.btn_talk = make_action_btn(acts,   0, 14, 114, 72, "TALK",   COL_MAGENTA, "TALK",   &s_ui.lbl_talk);
+    make_action_btn(acts, 122, 14,  92, 72, "SKIN",   COL_GOLD,    "SKIN",   NULL);
+    make_action_btn(acts, 222, 14, 100, 72, "COFFEE", COL_AMBER,   "coffee", NULL);
+    make_action_btn(acts, 330, 14, 100, 72, "SOOTHE", COL_CYAN,    "soothe", NULL);
+    make_action_btn(acts, 438, 14,  82, 72, "CAM",    COL_GREEN,   "CAM",    NULL);
 
     /* 25 FPS (40ms) smooth animation timer */
     lv_timer_create(ui_anim_cb, 40, NULL);

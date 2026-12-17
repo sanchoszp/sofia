@@ -2,9 +2,12 @@ idf_component_register(
     SRCS
         "main.c"
         "board_jc1060p470c.c"
+        "sd_storage.c"
+        "anim_player.c"
         "audio_es8311.c"
         "camera_ov02c10.c"
         "net_hub.c"
+        "ws_aikoder.c"
         "ui_sophia.c"
         "sophia_portraits.c"
     INCLUDE_DIRS "."
@@ -14,11 +17,18 @@ idf_component_register(
         esp_event
         esp_netif
         esp_http_client
-        json
-        driver
+        esp_websocket_client
+        fatfs
+        sdmmc
+        esp_hw_support
+        esp_driver_jpeg
+        esp_driver_cam
+        esp_driver_isp
         esp_driver_i2s
         esp_lcd
         esp_mm
         esp_timer
+        json
+        driver
         hal
 )
