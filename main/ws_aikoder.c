@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_heap_caps.h"
 #include "esp_websocket_client.h"
 #include "cJSON.h"
@@ -18,6 +19,8 @@ static const char *TAG = "ws_aikoder";
 
 static esp_websocket_client_handle_t s_ws = NULL;
 static volatile bool s_ws_connected = false;
+static volatile bool s_toggle_pending = false;
+static volatile int64_t s_last_toggle_ms = 0;
 static SemaphoreHandle_t s_ws_tx_mux = NULL;
 static uint8_t s_cur_audio_kind = 0;
 
@@ -196,6 +199,13 @@ static void ws_mic_task(void *arg)
     s_tx_batch[0] = 0x01;
 
     while (1) {
+        if (s_toggle_pending && s_ws_connected) {
+            s_toggle_pending = false;
+            const char *msg = "{\"type\":\"button\",\"action\":\"toggle\"}";
+            ws_send_text_safe(msg, (int)strlen(msg));
+            ESP_LOGI(TAG, "Sent TALK button toggle to Hub");
+        }
+
         if (!s_ws_connected || !audio_es8311_mic_ready()) {
             batch_samples = 0;
             vTaskDelay(pdMS_TO_TICKS(50));
@@ -286,9 +296,18 @@ bool ws_aikoder_is_connected(void)
 void ws_aikoder_toggle_talk(void)
 {
     if (!s_ws || !s_ws_connected) return;
-    audio_es8311_play(SOPHIA_SFX_WAKE);
-    const char *msg = "{\"type\":\"button\",\"action\":\"toggle\"}";
-    ws_send_text_safe(msg, (int)strlen(msg));
+    int64_t now_ms = esp_timer_get_time() / 1000;
+    if (now_ms - s_last_toggle_ms < 450) return; /* touch debounce */
+    s_last_toggle_ms = now_ms;
+
+    if (!net_hub_is_voice_active()) {
+        audio_es8311_clear_playback();
+        audio_es8311_play(SOPHIA_SFX_WAKE);
+        net_hub_set_voice_state("listening");
+    } else {
+        net_hub_set_voice_state("idle");
+    }
+    s_toggle_pending = true;
 }
 
 void ws_aikoder_start_session(void)

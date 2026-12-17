@@ -72,7 +72,7 @@ static esp_err_t es8311_hw_setup(int vol_0_100, int mic_gain_db)
         { 0x13, 0x10 }, /* Enable HP/Speaker output drive */
         { 0x14, 0x1A }, /* Enable analog MIC1 + max PGA gain */
         { 0x16, (uint8_t)gain_step }, /* ADC mic gain scale (0..42dB) */
-        { 0x17, 0xC8 }, /* ADC digital volume */
+        { 0x17, 0xE8 }, /* ADC digital volume (+20dB for room mic) */
         { 0x1C, 0x6A }, /* ADC EQ bypass + digital DC offset cancel */
         { 0x32, dac_vol }, /* DAC volume */
         { 0x37, 0x08 }, /* DAC ramp rate / EQ bypass */
@@ -292,8 +292,8 @@ size_t audio_es8311_read_mic16k(int16_t *out_16k, size_t max_samples)
         float y2 = x2 - s_dc_prev_x + 0.995f * s_dc_prev_y;
         s_dc_prev_x = x2; s_dc_prev_y = y2;
 
-        float o0 = y0;
-        float o1 = 0.5f * (y1 + y2);
+        float o0 = y0 * 3.5f;
+        float o1 = 0.5f * (y1 + y2) * 3.5f;
 
         if (o0 > 32767.0f) o0 = 32767.0f; else if (o0 < -32768.0f) o0 = -32768.0f;
         if (o1 > 32767.0f) o1 = 32767.0f; else if (o1 < -32768.0f) o1 = -32768.0f;

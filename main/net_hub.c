@@ -152,7 +152,7 @@ static void poll_hub_once(void)
 
     esp_http_client_config_t cfg = {
         .url = url,
-        .timeout_ms = 4000,
+        .timeout_ms = 8000,
         .buffer_size = 4096,
         .event_handler = http_ev_handler,
         .user_data = &hb,
@@ -168,9 +168,13 @@ static void poll_hub_once(void)
         ESP_LOGW(TAG, "GET /api/status failed: err=%d code=%d len=%u",
                  (int)err, code, (unsigned)hb.len);
         xSemaphoreTake(s_state_mux, portMAX_DELAY);
-        s_state.hub_online = false;
-        snprintf(s_state.status_note, sizeof(s_state.status_note),
-                 "Hub offline (%s:%d)", rcfg->hub_host, rcfg->hub_port);
+        if (!s_state.ws_online) {
+            s_state.hub_online = false;
+            snprintf(s_state.status_note, sizeof(s_state.status_note),
+                     "Hub offline (%s:%d)", rcfg->hub_host, rcfg->hub_port);
+        } else {
+            s_state.hub_online = true;
+        }
         xSemaphoreGive(s_state_mux);
         return;
     }
@@ -179,9 +183,13 @@ static void poll_hub_once(void)
     if (!root) {
         ESP_LOGW(TAG, "cJSON_Parse failed on /api/status (%u bytes)", (unsigned)hb.len);
         xSemaphoreTake(s_state_mux, portMAX_DELAY);
-        s_state.hub_online = false;
-        snprintf(s_state.status_note, sizeof(s_state.status_note),
-                 "JSON parse err (%u B)", (unsigned)hb.len);
+        if (!s_state.ws_online) {
+            s_state.hub_online = false;
+            snprintf(s_state.status_note, sizeof(s_state.status_note),
+                     "JSON parse err (%u B)", (unsigned)hb.len);
+        } else {
+            s_state.hub_online = true;
+        }
         xSemaphoreGive(s_state_mux);
         return;
     }
@@ -427,7 +435,13 @@ void net_hub_set_ws_online(bool online)
     if (!s_state_mux) return;
     xSemaphoreTake(s_state_mux, portMAX_DELAY);
     s_state.ws_online = online;
-    if (online) s_state.hub_online = true;
+    if (online) {
+        s_state.hub_online = true;
+        if (!s_state.air_alert) {
+            snprintf(s_state.status_note, sizeof(s_state.status_note),
+                     "Hub linked | Live WS");
+        }
+    }
     xSemaphoreGive(s_state_mux);
 }
 
