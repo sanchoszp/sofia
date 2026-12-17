@@ -49,7 +49,8 @@ typedef struct {
     int64_t  coffee_anim_until_ms;
 
     lv_obj_t *eq_bars[NUM_EQ_BARS];
-    lv_obj_t *sparks[NUM_SPARKS];
+    lv_color_t last_border_col;
+    bool       has_border_col;
 
     lv_obj_t *lbl_routine;
     lv_obj_t *lbl_note;
@@ -275,17 +276,16 @@ static void ui_anim_cb(lv_timer_t *t)
         }
     }
 
-    /* 2. Breathing / Beat-Synced Neon Portrait Border */
-    float breath = 0.5f + 0.5f * sinf((float)s_ui.frame * (music_fun ? 0.28f : 0.08f));
+    /* 2. State Neon Portrait Border (update ONLY on color change to avoid full-frame redraws) */
     lv_color_t accent = COL_CYAN;
     if (st.air_alert) {
-        accent = ((s_ui.frame / 6) % 2 == 0) ? COL_RED : COL_AMBER;
+        accent = ((s_ui.frame / 12) % 2 == 0) ? COL_RED : COL_AMBER;
     } else if (cam_on) {
         accent = COL_GREEN;
     } else if (speaking) {
         accent = COL_MAGENTA;
     } else if (music_fun) {
-        int cyc = (s_ui.frame / 8) % 3;
+        int cyc = (s_ui.frame / 16) % 3;
         accent = (cyc == 0) ? COL_MAGENTA : ((cyc == 1) ? COL_CYAN : COL_GOLD);
     } else if (listening) {
         accent = COL_GREEN;
@@ -299,28 +299,10 @@ static void ui_anim_cb(lv_timer_t *t)
         accent = COL_AMBER;
     }
 
-    int opa_val = 165 + (int)(breath * 90.0f);
-    if (music_fun && st.dj_beat > 120) opa_val = 255;
-    lv_obj_set_style_border_color(s_ui.portrait_frame, accent, 0);
-    lv_obj_set_style_border_opa(s_ui.portrait_frame, (lv_opa_t)opa_val, 0);
-
-    /* 3. Floating Sparkles when dancing to music, petted, loving, or high oxytocin */
-    bool show_sparks = !cam_on && (music_fun || petted || (st.oxytocin >= 82) ||
-                                   (strcmp(st.emotion, "loving") == 0));
-    for (int i = 0; i < NUM_SPARKS; i++) {
-        if (show_sparks) {
-            lv_obj_clear_flag(s_ui.sparks[i], LV_OBJ_FLAG_HIDDEN);
-            float spd = music_fun ? 0.24f : 0.14f;
-            float ph = (float)s_ui.frame * spd + (float)i * 1.6f;
-            int sx = 24 + i * 86 + (int)(sinf(ph) * (music_fun ? 22.0f : 14.0f));
-            int sy = 20 + (int)((1.0f - fmodf(ph * 0.35f, 1.0f)) * 110.0f);
-            lv_obj_set_pos(s_ui.sparks[i], sx, sy);
-            lv_color_t sp_col = music_fun ? ((i % 2 == 0) ? COL_CYAN : COL_MAGENTA)
-                                          : (petted ? COL_MAGENTA : COL_GOLD);
-            lv_obj_set_style_text_color(s_ui.sparks[i], sp_col, 0);
-        } else {
-            lv_obj_add_flag(s_ui.sparks[i], LV_OBJ_FLAG_HIDDEN);
-        }
+    if (!s_ui.has_border_col || !lv_color_eq(s_ui.last_border_col, accent)) {
+        s_ui.last_border_col = accent;
+        s_ui.has_border_col = true;
+        lv_obj_set_style_border_color(s_ui.portrait_frame, accent, 0);
     }
 
     /* 4. 12-band Live Equalizer (DJ WASAPI spectrum / Sophia Voice / Mic / Ambient) */
@@ -348,7 +330,7 @@ static void ui_anim_cb(lv_timer_t *t)
             h = 5 + (int)(w * 5.0f);
         }
         lv_obj_set_size(s_ui.eq_bars[i], 10, h);
-        lv_obj_set_y(s_ui.eq_bars[i], 376 - h / 2);
+        lv_obj_set_y(s_ui.eq_bars[i], 382 - h / 2);
         lv_obj_set_style_bg_color(s_ui.eq_bars[i], bar_col, 0);
     }
 
@@ -425,7 +407,8 @@ static void ui_anim_cb(lv_timer_t *t)
              music_fun ? "dancing to music" : st.routine,
              cam_on ? "OV02C10" : st.active_skin);
     lv_label_set_text(s_ui.lbl_routine, rt);
-    lv_label_set_text(s_ui.lbl_note, st.status_note);
+    const char *cam_msg = camera_ov02c10_status_msg();
+    lv_label_set_text(s_ui.lbl_note, (cam_msg && cam_msg[0]) ? cam_msg : st.status_note);
 
     lv_bar_set_value(s_ui.bar_energy, st.energy, LV_ANIM_ON);
     lv_bar_set_value(s_ui.bar_oxy,    st.oxytocin, LV_ANIM_ON);
@@ -508,12 +491,13 @@ void ui_sophia_init(lv_display_t *disp)
     lv_obj_set_style_pad_all(left, 12, 0);
     lv_obj_add_event_cb(left, face_tap_cb, LV_EVENT_CLICKED, NULL);
 
-    /* Neon-framed rounded portrait container (348 x 348) */
+    /* Direct-blit portrait container (360 x 360 = 4px border around exact 352 x 352 video,
+     * radius=0 & clip_corner=false so LVGL does a zero-mask raw RGB565 blit at full 25 fps!) */
     s_ui.portrait_frame = lv_obj_create(left);
-    lv_obj_set_size(s_ui.portrait_frame, 348, 348);
-    lv_obj_set_pos(s_ui.portrait_frame, 22, 6);
-    lv_obj_set_style_radius(s_ui.portrait_frame, 24, 0);
-    lv_obj_set_style_clip_corner(s_ui.portrait_frame, true, 0);
+    lv_obj_set_size(s_ui.portrait_frame, 360, 360);
+    lv_obj_set_pos(s_ui.portrait_frame, 16, 2);
+    lv_obj_set_style_radius(s_ui.portrait_frame, 0, 0);
+    lv_obj_set_style_clip_corner(s_ui.portrait_frame, false, 0);
     lv_obj_set_style_bg_color(s_ui.portrait_frame, COL_FACE_BG, 0);
     lv_obj_set_style_border_color(s_ui.portrait_frame, COL_CYAN, 0);
     lv_obj_set_style_border_width(s_ui.portrait_frame, 4, 0);
@@ -532,22 +516,13 @@ void ui_sophia_init(lv_display_t *disp)
     lv_obj_center(s_ui.portrait_img);
     lv_obj_clear_flag(s_ui.portrait_img, LV_OBJ_FLAG_CLICKABLE);
 
-    /* Floating Sparkles over portrait when dancing / petted / high oxytocin */
-    const char *spark_glyphs[NUM_SPARKS] = { "*", "+", "*", "+" };
-    for (int i = 0; i < NUM_SPARKS; i++) {
-        lv_obj_t *sp = lv_label_create(s_ui.portrait_frame);
-        lv_label_set_text(sp, spark_glyphs[i]);
-        lv_obj_set_style_text_font(sp, &lv_font_montserrat_28, 0);
-        lv_obj_set_style_text_color(sp, COL_MAGENTA, 0);
-        lv_obj_add_flag(sp, LV_OBJ_FLAG_HIDDEN);
-        s_ui.sparks[i] = sp;
-    }
+
 
     /* 12-bar Neon Voice & DJ Equalizer Wave under portrait */
     for (int i = 0; i < NUM_EQ_BARS; i++) {
         lv_obj_t *b = lv_obj_create(left);
         lv_obj_set_size(b, 10, 8);
-        lv_obj_set_pos(b, 86 + i * 18, 372);
+        lv_obj_set_pos(b, 86 + i * 18, 382);
         lv_obj_set_style_radius(b, 5, 0);
         lv_obj_set_style_bg_color(b, COL_CYAN, 0);
         lv_obj_set_style_border_width(b, 0, 0);
@@ -611,5 +586,5 @@ void ui_sophia_init(lv_display_t *disp)
     make_action_btn(acts, 438, 14,  82, 72, "CAM",    COL_GREEN,   "CAM",    NULL);
 
     /* 25 FPS (40ms) smooth animation timer */
-    lv_timer_create(ui_anim_cb, 40, NULL);
+    lv_timer_create(ui_anim_cb, 33, NULL);
 }

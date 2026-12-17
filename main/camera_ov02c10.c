@@ -2,6 +2,7 @@
 #include "sophia_config.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 #include "esp_attr.h"
 #include "esp_log.h"
@@ -89,13 +90,27 @@ static SemaphoreHandle_t       s_cam_mux = NULL;
 static bool s_detected = false;
 static volatile bool s_watch_on = false;
 static volatile bool s_stop_req = false;
+static volatile int  s_isr_fb_idx = 0;
 static uint16_t s_chip_id = 0;
+static char s_status_msg[48] = "";
 
 static esp_err_t sccb_w8(uint16_t reg, uint8_t val)
 {
     if (!s_sccb) return ESP_ERR_INVALID_STATE;
     uint8_t b[3] = { (uint8_t)(reg >> 8), (uint8_t)(reg & 0xFF), val };
     return i2c_master_transmit(s_sccb, b, 3, 100);
+}
+
+static bool IRAM_ATTR cam_on_get_new_trans(esp_cam_ctlr_handle_t handle,
+                                           esp_cam_ctlr_trans_t *trans, void *user_data)
+{
+    (void)handle;
+    (void)user_data;
+    int idx = s_isr_fb_idx;
+    s_isr_fb_idx = idx ^ 1;
+    trans->buffer = s_fb[idx];
+    trans->buflen = OV_CAM_FB_LEN;
+    return false;
 }
 
 static bool IRAM_ATTR cam_on_finished(esp_cam_ctlr_handle_t handle,
@@ -106,7 +121,7 @@ static bool IRAM_ATTR cam_on_finished(esp_cam_ctlr_handle_t handle,
     BaseType_t woken = pdFALSE;
     if (s_done_q && trans && trans->buffer) {
         void *buf = trans->buffer;
-        xQueueSendFromISR(s_done_q, &buf, &woken);
+        xQueueOverwriteFromISR(s_done_q, &buf, &woken);
     }
     return woken == pdTRUE;
 }
@@ -163,31 +178,23 @@ static void cam_stream_cleanup(void)
 static void cam_capture_task(void *arg)
 {
     (void)arg;
-    /* Queue initial framebuffers */
-    for (int i = 0; i < OV_CAM_NBUF; i++) {
+    int rx_idx = 0;
+    while (!s_stop_req) {
         esp_cam_ctlr_trans_t tr = {
-            .buffer = s_fb[i],
+            .buffer = s_fb[rx_idx],
             .buflen = OV_CAM_FB_LEN,
         };
-        esp_cam_ctlr_receive(s_cam, &tr, pdMS_TO_TICKS(200));
-    }
+        rx_idx ^= 1;
+        esp_cam_ctlr_receive(s_cam, &tr, pdMS_TO_TICKS(150));
 
-    while (!s_stop_req) {
         void *buf = NULL;
-        if (xQueueReceive(s_done_q, &buf, pdMS_TO_TICKS(100)) == pdTRUE && buf) {
+        if (xQueueReceive(s_done_q, &buf, pdMS_TO_TICKS(50)) == pdTRUE && buf) {
             esp_cache_msync(buf, OV_CAM_FB_LEN, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
             int back = 1 - s_prev_front;
             downscale_center_to_preview((const uint16_t *)buf, (uint16_t *)s_prev_buf[back]);
             s_prev_front = back;
             s_prev_seq++;
             s_prev_ready = true;
-
-            /* Recycle buffer back to CSI */
-            esp_cam_ctlr_trans_t tr = {
-                .buffer = buf,
-                .buflen = OV_CAM_FB_LEN,
-            };
-            esp_cam_ctlr_receive(s_cam, &tr, pdMS_TO_TICKS(100));
         }
     }
 
@@ -264,13 +271,23 @@ static bool cam_stream_start(void)
         s_prev_dsc[i].data          = s_prev_buf[i];
     }
 
-    s_done_q = xQueueCreate(OV_CAM_NBUF + 1, sizeof(void *));
+    s_done_q = xQueueCreate(1, sizeof(void *));
+    s_isr_fb_idx = 0;
     esp_cam_ctlr_evt_cbs_t cbs = {
-        .on_get_new_trans  = NULL,
+        .on_get_new_trans  = cam_on_get_new_trans,
         .on_trans_finished = cam_on_finished,
     };
-    if (esp_cam_ctlr_register_event_callbacks(s_cam, &cbs, NULL) != ESP_OK ||
-        esp_cam_ctlr_enable(s_cam) != ESP_OK) {
+    esp_err_t cerr = esp_cam_ctlr_register_event_callbacks(s_cam, &cbs, NULL);
+    if (cerr != ESP_OK) {
+        snprintf(s_status_msg, sizeof(s_status_msg), "CAM cb err %d", (int)cerr);
+        ESP_LOGE(TAG, "CSI cb register failed: %s", esp_err_to_name(cerr));
+        cam_stream_cleanup();
+        return false;
+    }
+    cerr = esp_cam_ctlr_enable(s_cam);
+    if (cerr != ESP_OK) {
+        snprintf(s_status_msg, sizeof(s_status_msg), "CAM en err %d", (int)cerr);
+        ESP_LOGE(TAG, "CSI enable failed: %s", esp_err_to_name(cerr));
         cam_stream_cleanup();
         return false;
     }
@@ -288,7 +305,7 @@ static bool cam_stream_start(void)
         .bayer_order            = COLOR_RAW_ELEMENT_ORDER_GBRG,
     };
     if (esp_isp_new_processor(&isp, &s_isp) != ESP_OK || esp_isp_enable(s_isp) != ESP_OK) {
-        ESP_LOGE(TAG, "ISP init failed");
+        snprintf(s_status_msg, sizeof(s_status_msg), "CAM ISP err"); ESP_LOGE(TAG, "ISP init failed");
         cam_stream_cleanup();
         return false;
     }
@@ -308,7 +325,7 @@ static bool cam_stream_start(void)
     }
 
     if (esp_cam_ctlr_start(s_cam) != ESP_OK) {
-        ESP_LOGE(TAG, "CSI start failed");
+        snprintf(s_status_msg, sizeof(s_status_msg), "CAM start err"); ESP_LOGE(TAG, "CSI start failed");
         cam_stream_cleanup();
         return false;
     }
@@ -318,8 +335,8 @@ static bool cam_stream_start(void)
 
     s_stop_req = false;
     s_watch_on = true;
-    xTaskCreatePinnedToCore(cam_capture_task, "ov02c10_cap", 4096, NULL, 3, &s_cam_task, 1);
-    ESP_LOGI(TAG, "OV02C10 live preview started (1920x1080 -> 352x352)");
+    xTaskCreatePinnedToCore(cam_capture_task, "ov02c10_cap", 4096, NULL, 3, &s_cam_task, 0);
+    snprintf(s_status_msg, sizeof(s_status_msg), "OV02C10 LIVE"); ESP_LOGI(TAG, "OV02C10 live preview started (1920x1080 -> 352x352)");
     return true;
 }
 
@@ -364,13 +381,24 @@ bool camera_ov02c10_is_watching(void)   { return s_watch_on; }
 bool camera_ov02c10_detected(void)      { return s_detected; }
 bool camera_ov02c10_watch_enabled(void) { return s_watch_on; }
 uint16_t camera_ov02c10_chip_id(void)   { return s_chip_id; }
+const char *camera_ov02c10_status_msg(void) { return s_status_msg; }
 
 void camera_ov02c10_toggle_watch(void)
 {
-    if (!s_detected || !s_cam_mux) return;
+    if (!s_cam_mux) return;
+    if (!s_detected) {
+        /* Retry I2C probe in case camera ribbon was connected or woke late */
+        if (s_i2c_bus && i2c_master_probe(s_i2c_bus, BOARD_OV02C10_I2C_ADDR, 100) == ESP_OK) {
+            s_detected = true;
+        } else {
+            snprintf(s_status_msg, sizeof(s_status_msg), "CAM not found (0x36)");
+            return;
+        }
+    }
     xSemaphoreTake(s_cam_mux, portMAX_DELAY);
     if (s_watch_on) {
         s_stop_req = true;
+        s_status_msg[0] = '\0';
     } else if (!s_cam_task) {
         cam_stream_start();
     }
