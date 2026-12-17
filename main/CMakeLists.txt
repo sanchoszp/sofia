@@ -19,4 +19,5 @@ idf_component_register(
         esp_lcd
         esp_mm
         esp_timer
+        hal
 )
