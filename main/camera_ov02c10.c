@@ -30,12 +30,12 @@ static const char *TAG = "cam_ov02c10";
 typedef struct { uint16_t reg; uint8_t val; } ov_reg_t;
 
 /* Verified OV02C10 2-lane RAW10 1920x1080 30fps register set for ESP32-P4 CSI+ISP
- * (from Espressif esp-video-components / biishop/NucleoOS-P4-v3.8) */
+ * Indoor exposure (0x3501/0x3502 = 0x0470) + 8x analog gain (0x3508 = 0x08) */
 static const ov_reg_t s_ov02c10_init[] = {
     {0x0301,0x08}, {0x0303,0x06}, {0x0304,0x01}, {0x0305,0x90}, {0x0313,0x40}, {0x031C,0x4F},
     {0x3016,0x32}, {0x301B,0xF0}, {0x3020,0x97}, {0x3021,0x23}, {0x3022,0x01}, {0x3026,0xB4},
     {0x3027,0xF1}, {0x303B,0x00}, {0x303C,0x4F}, {0x303D,0xE6}, {0x303E,0x00}, {0x303F,0x03},
-    {0x3501,0x04}, {0x3502,0x00}, {0x3504,0x0C}, {0x3507,0x00}, {0x3508,0x40}, {0x3509,0x00},
+    {0x3501,0x04}, {0x3502,0x70}, {0x3504,0x0C}, {0x3507,0x00}, {0x3508,0x08}, {0x3509,0x00},
     {0x350A,0x01}, {0x350B,0x00}, {0x350C,0x41}, {0x3600,0x84}, {0x3603,0x08}, {0x3610,0x57},
     {0x3611,0x1B}, {0x3613,0x78}, {0x3623,0x00}, {0x3632,0xA0}, {0x3642,0xE8}, {0x364C,0x70},
     {0x365D,0x00}, {0x365F,0x0F}, {0x3708,0x30}, {0x3714,0x24}, {0x3725,0x02}, {0x3737,0x08},
@@ -178,17 +178,9 @@ static void cam_stream_cleanup(void)
 static void cam_capture_task(void *arg)
 {
     (void)arg;
-    int rx_idx = 0;
     while (!s_stop_req) {
-        esp_cam_ctlr_trans_t tr = {
-            .buffer = s_fb[rx_idx],
-            .buflen = OV_CAM_FB_LEN,
-        };
-        rx_idx ^= 1;
-        esp_cam_ctlr_receive(s_cam, &tr, pdMS_TO_TICKS(150));
-
         void *buf = NULL;
-        if (xQueueReceive(s_done_q, &buf, pdMS_TO_TICKS(50)) == pdTRUE && buf) {
+        if (xQueueReceive(s_done_q, &buf, pdMS_TO_TICKS(100)) == pdTRUE && buf) {
             esp_cache_msync(buf, OV_CAM_FB_LEN, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
             int back = 1 - s_prev_front;
             downscale_center_to_preview((const uint16_t *)buf, (uint16_t *)s_prev_buf[back]);
@@ -224,24 +216,27 @@ static bool cam_stream_start(void)
     vTaskDelay(pdMS_TO_TICKS(15));
     for (size_t i = 0; i < sizeof(s_ov02c10_init) / sizeof(s_ov02c10_init[0]); i++) {
         if (sccb_w8(s_ov02c10_init[i].reg, s_ov02c10_init[i].val) != ESP_OK) {
+            snprintf(s_status_msg, sizeof(s_status_msg), "CAM I2C err 0x%04X", s_ov02c10_init[i].reg);
             ESP_LOGE(TAG, "OV02C10 reg write failed @ 0x%04X", s_ov02c10_init[i].reg);
             cam_stream_cleanup();
             return false;
         }
     }
 
+    /* CSI DMA receives color RGB565 directly from ISP (bypassing CSI converter on IDF v5.5.7+) */
     esp_cam_ctlr_csi_config_t csi = {
         .ctlr_id                = 0,
         .h_res                  = OV_CAM_W,
         .v_res                  = OV_CAM_H,
         .lane_bit_rate_mbps     = OV_CAM_LANE_MBPS,
-        .input_data_color_type  = CAM_CTLR_COLOR_RAW10,
-        .output_data_color_type = CAM_CTLR_COLOR_RAW10,
+        .input_data_color_type  = CAM_CTLR_COLOR_RGB565,
+        .output_data_color_type = CAM_CTLR_COLOR_RGB565,
         .data_lane_num          = 2,
         .byte_swap_en           = false,
         .queue_items            = OV_CAM_NBUF,
     };
     if (esp_cam_new_csi_ctlr(&csi, &s_cam) != ESP_OK) {
+        snprintf(s_status_msg, sizeof(s_status_msg), "CAM CSI init err");
         ESP_LOGE(TAG, "CSI init failed");
         cam_stream_cleanup();
         return false;
@@ -250,6 +245,7 @@ static bool cam_stream_start(void)
     for (int i = 0; i < OV_CAM_NBUF; i++) {
         s_fb[i] = (uint8_t *)heap_caps_aligned_alloc(64, OV_CAM_FB_LEN, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (!s_fb[i]) {
+            snprintf(s_status_msg, sizeof(s_status_msg), "CAM FB alloc err");
             ESP_LOGE(TAG, "Camera FB %d alloc failed", i);
             cam_stream_cleanup();
             return false;
@@ -305,7 +301,8 @@ static bool cam_stream_start(void)
         .bayer_order            = COLOR_RAW_ELEMENT_ORDER_GBRG,
     };
     if (esp_isp_new_processor(&isp, &s_isp) != ESP_OK || esp_isp_enable(s_isp) != ESP_OK) {
-        snprintf(s_status_msg, sizeof(s_status_msg), "CAM ISP err"); ESP_LOGE(TAG, "ISP init failed");
+        snprintf(s_status_msg, sizeof(s_status_msg), "CAM ISP err");
+        ESP_LOGE(TAG, "ISP init failed");
         cam_stream_cleanup();
         return false;
     }
@@ -325,7 +322,8 @@ static bool cam_stream_start(void)
     }
 
     if (esp_cam_ctlr_start(s_cam) != ESP_OK) {
-        snprintf(s_status_msg, sizeof(s_status_msg), "CAM start err"); ESP_LOGE(TAG, "CSI start failed");
+        snprintf(s_status_msg, sizeof(s_status_msg), "CAM start err");
+        ESP_LOGE(TAG, "CSI start failed");
         cam_stream_cleanup();
         return false;
     }
@@ -336,7 +334,8 @@ static bool cam_stream_start(void)
     s_stop_req = false;
     s_watch_on = true;
     xTaskCreatePinnedToCore(cam_capture_task, "ov02c10_cap", 4096, NULL, 3, &s_cam_task, 0);
-    snprintf(s_status_msg, sizeof(s_status_msg), "OV02C10 LIVE"); ESP_LOGI(TAG, "OV02C10 live preview started (1920x1080 -> 352x352)");
+    snprintf(s_status_msg, sizeof(s_status_msg), "OV02C10 LIVE");
+    ESP_LOGI(TAG, "OV02C10 live preview started (1920x1080 -> 352x352)");
     return true;
 }
 
@@ -376,18 +375,17 @@ esp_err_t camera_ov02c10_init(i2c_master_bus_handle_t i2c_bus)
     return ESP_OK;
 }
 
-bool camera_ov02c10_is_ready(void)      { return s_detected; }
-bool camera_ov02c10_is_watching(void)   { return s_watch_on; }
-bool camera_ov02c10_detected(void)      { return s_detected; }
-bool camera_ov02c10_watch_enabled(void) { return s_watch_on; }
-uint16_t camera_ov02c10_chip_id(void)   { return s_chip_id; }
+bool camera_ov02c10_is_ready(void)          { return s_detected; }
+bool camera_ov02c10_is_watching(void)       { return s_watch_on; }
+bool camera_ov02c10_detected(void)          { return s_detected; }
+bool camera_ov02c10_watch_enabled(void)     { return s_watch_on; }
+uint16_t camera_ov02c10_chip_id(void)       { return s_chip_id; }
 const char *camera_ov02c10_status_msg(void) { return s_status_msg; }
 
 void camera_ov02c10_toggle_watch(void)
 {
     if (!s_cam_mux) return;
     if (!s_detected) {
-        /* Retry I2C probe in case camera ribbon was connected or woke late */
         if (s_i2c_bus && i2c_master_probe(s_i2c_bus, BOARD_OV02C10_I2C_ADDR, 100) == ESP_OK) {
             s_detected = true;
         } else {
