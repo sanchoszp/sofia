@@ -14,6 +14,7 @@
 #include "esp_http_client.h"
 #include "esp_sntp.h"
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
 #include "cJSON.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -22,10 +23,13 @@
 
 static const char *TAG = "net_hub";
 
+#define HUB_RESP_BUF_CAP (256 * 1024)
+
 static SemaphoreHandle_t s_state_mux = NULL;
 static sophia_state_t s_state;
 static QueueHandle_t s_action_q = NULL;
 static bool s_prev_alert = false;
+static char *s_resp_buf = NULL;
 
 typedef struct {
     bool is_pet;
@@ -53,6 +57,7 @@ static void copy_ascii_clean(char *dst, size_t dst_sz, const char *src, const ch
 
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
+    (void)arg;
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
@@ -125,16 +130,24 @@ static esp_err_t http_ev_handler(esp_http_client_event_t *evt)
 
 static void poll_hub_once(void)
 {
-    static char resp_buf[16384];
-    http_buf_t hb = { .buf = resp_buf, .len = 0, .cap = sizeof(resp_buf) };
-    resp_buf[0] = '\0';
+    if (!s_resp_buf) {
+        s_resp_buf = (char *)heap_caps_malloc(HUB_RESP_BUF_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_resp_buf) {
+            ESP_LOGE(TAG, "Failed to allocate %d B PSRAM HTTP buffer", HUB_RESP_BUF_CAP);
+            return;
+        }
+    }
+
+    http_buf_t hb = { .buf = s_resp_buf, .len = 0, .cap = HUB_RESP_BUF_CAP };
+    s_resp_buf[0] = '\0';
 
     char url[128];
     snprintf(url, sizeof(url), "http://%s:%d/api/status", SOPHIA_HUB_HOST, SOPHIA_HUB_PORT);
 
     esp_http_client_config_t cfg = {
         .url = url,
-        .timeout_ms = 2500,
+        .timeout_ms = 4000,
+        .buffer_size = 4096,
         .event_handler = http_ev_handler,
         .user_data = &hb,
     };
@@ -146,6 +159,8 @@ static void poll_hub_once(void)
     esp_http_client_cleanup(client);
 
     if (err != ESP_OK || code != 200 || hb.len == 0) {
+        ESP_LOGW(TAG, "GET /api/status failed: err=%d code=%d len=%u",
+                 (int)err, code, (unsigned)hb.len);
         xSemaphoreTake(s_state_mux, portMAX_DELAY);
         s_state.hub_online = false;
         snprintf(s_state.status_note, sizeof(s_state.status_note),
@@ -154,14 +169,25 @@ static void poll_hub_once(void)
         return;
     }
 
-    cJSON *root = cJSON_Parse(resp_buf);
-    if (!root) return;
+    cJSON *root = cJSON_Parse(s_resp_buf);
+    if (!root) {
+        ESP_LOGW(TAG, "cJSON_Parse failed on /api/status (%u bytes)", (unsigned)hb.len);
+        xSemaphoreTake(s_state_mux, portMAX_DELAY);
+        s_state.hub_online = false;
+        snprintf(s_state.status_note, sizeof(s_state.status_note),
+                 "JSON parse err (%u B)", (unsigned)hb.len);
+        xSemaphoreGive(s_state_mux);
+        return;
+    }
 
-    const cJSON *lc = cJSON_GetObjectItemCaseSensitive(root, "living_core");
+    const cJSON *lc       = cJSON_GetObjectItemCaseSensitive(root, "living_core");
     const cJSON *hormones = lc ? cJSON_GetObjectItemCaseSensitive(lc, "hormones") : NULL;
-    const cJSON *vitals = lc ? cJSON_GetObjectItemCaseSensitive(lc, "vitals") : NULL;
-    const cJSON *weather = cJSON_GetObjectItemCaseSensitive(root, "weather");
-    const cJSON *alert = cJSON_GetObjectItemCaseSensitive(root, "alert_status");
+    const cJSON *vitals   = lc ? cJSON_GetObjectItemCaseSensitive(lc, "vitals") : NULL;
+    const cJSON *weather  = cJSON_GetObjectItemCaseSensitive(root, "weather");
+    const cJSON *alert    = cJSON_GetObjectItemCaseSensitive(root, "alert");
+    if (!alert) {
+        alert = cJSON_GetObjectItemCaseSensitive(root, "alert_status");
+    }
 
     bool now_alert = false;
 
@@ -229,7 +255,7 @@ static void post_hub_cmd(const hub_cmd_t *cmd)
     esp_http_client_config_t cfg = {
         .url = url,
         .method = HTTP_METHOD_POST,
-        .timeout_ms = 2500,
+        .timeout_ms = 3000,
     };
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) return;
@@ -261,10 +287,10 @@ static void hub_worker_task(void *arg)
             continue;
         }
 
-        int64_t now = esp_timer_get_time() / 1000;
-        if (s_state.wifi_connected && (now - last_poll >= SOPHIA_POLL_MS)) {
+        int64_t now_ms = esp_timer_get_time() / 1000;
+        if (s_state.wifi_connected && (now_ms - last_poll >= SOPHIA_POLL_MS)) {
             poll_hub_once();
-            last_poll = now;
+            last_poll = now_ms;
         }
     }
 }
@@ -272,13 +298,13 @@ static void hub_worker_task(void *arg)
 esp_err_t net_hub_start(void)
 {
     s_state_mux = xSemaphoreCreateMutex();
-    s_action_q = xQueueCreate(8, sizeof(hub_cmd_t));
+    s_action_q  = xQueueCreate(8, sizeof(hub_cmd_t));
 
     memset(&s_state, 0, sizeof(s_state));
-    s_state.energy = 78;
+    s_state.energy   = 78;
     s_state.oxytocin = 70;
-    s_state.stress = 14;
-    s_state.boredom = 18;
+    s_state.stress   = 14;
+    s_state.boredom  = 18;
     snprintf(s_state.routine, sizeof(s_state.routine), "standby");
     snprintf(s_state.user_location, sizeof(s_state.user_location), "home");
     snprintf(s_state.user_mood, sizeof(s_state.user_mood), "calm");
@@ -297,16 +323,16 @@ esp_err_t net_hub_start(void)
     ESP_ERROR_CHECK(esp_event_handler_instance_register(
         IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL, NULL));
 
-    wifi_config_t wifi_cfg = {0};
-    snprintf((char *)wifi_cfg.sta.ssid, sizeof(wifi_cfg.sta.ssid), "%s", SOPHIA_WIFI_SSID);
-    snprintf((char *)wifi_cfg.sta.password, sizeof(wifi_cfg.sta.password), "%s", SOPHIA_WIFI_PASS);
+    wifi_config_t wifi_cfg = { 0 };
+    strncpy((char *)wifi_cfg.sta.ssid, SOPHIA_WIFI_SSID, sizeof(wifi_cfg.sta.ssid) - 1);
+    strncpy((char *)wifi_cfg.sta.password, SOPHIA_WIFI_PASS, sizeof(wifi_cfg.sta.password) - 1);
     wifi_cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg));
     ESP_ERROR_CHECK(esp_wifi_start());
 
-    xTaskCreatePinnedToCore(hub_worker_task, "hub_worker", 8192, NULL, 4, NULL, 1);
+    xTaskCreatePinnedToCore(hub_worker_task, "hub_worker", 8192, NULL, 4, NULL, 0);
     return ESP_OK;
 }
 
@@ -320,35 +346,29 @@ void net_hub_get_state(sophia_state_t *out)
 
 void net_hub_send_action(const char *action_name)
 {
-    if (!s_action_q || !action_name) return;
-    if (strcmp(action_name, "coffee") == 0) {
-        xSemaphoreTake(s_state_mux, portMAX_DELAY);
-        s_state.last_coffee_ms = esp_timer_get_time() / 1000;
-        xSemaphoreGive(s_state_mux);
-        audio_es8311_play(SOPHIA_SFX_COFFEE);
-    } else if (strcmp(action_name, "soothe") == 0) {
-        audio_es8311_play(SOPHIA_SFX_SOOTHE);
-    }
+    if (!action_name || !s_action_q) return;
     hub_cmd_t cmd = { .is_pet = false };
     snprintf(cmd.action, sizeof(cmd.action), "%s", action_name);
     xQueueSend(s_action_q, &cmd, 0);
+
+    if (strcmp(action_name, "coffee") == 0) {
+        audio_es8311_play(SOPHIA_SFX_COFFEE);
+    } else if (strcmp(action_name, "soothe") == 0) {
+        audio_es8311_play(SOPHIA_SFX_SOOTHE);
+    } else {
+        audio_es8311_play(SOPHIA_SFX_TAP);
+    }
 }
 
 void net_hub_send_pet(void)
 {
     if (!s_action_q) return;
     xSemaphoreTake(s_state_mux, portMAX_DELAY);
-    s_state.last_pet_ms = esp_timer_get_time() / 1000;
+    s_state.pet_until_ms = (esp_timer_get_time() / 1000) + 5000;
+    if (s_state.oxytocin < 96) s_state.oxytocin += 4;
     xSemaphoreGive(s_state_mux);
 
     audio_es8311_play(SOPHIA_SFX_PET);
-    hub_cmd_t cmd = { .is_pet = true, .action = "pet" };
-    xQueueSend(s_action_q, &cmd, 0);
-}
-
-void net_hub_trigger_poll(void)
-{
-    if (!s_action_q) return;
-    hub_cmd_t cmd = { .is_pet = false, .action = "" };
+    hub_cmd_t cmd = { .is_pet = true, .action = "" };
     xQueueSend(s_action_q, &cmd, 0);
 }

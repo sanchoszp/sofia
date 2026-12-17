@@ -6,6 +6,7 @@ idf_component_register(
         "camera_ov02c10.c"
         "net_hub.c"
         "ui_sophia.c"
+        "sophia_portraits.c"
     INCLUDE_DIRS "."
     REQUIRES
         nvs_flash
