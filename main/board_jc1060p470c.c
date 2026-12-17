@@ -25,7 +25,7 @@ static i2c_master_bus_handle_t s_i2c_bus = NULL;
 static esp_lcd_panel_handle_t  s_panel   = NULL;
 static esp_lcd_touch_handle_t  s_touch   = NULL;
 
-/* Double-buffered VSYNC compositor state (ported from NucleoOS-P4 nv_disp.cpp) */
+/* Double-buffered VSYNC compositor state (ported verbatim from biishop/NucleoOS-P4-v3.8) */
 static uint8_t          *s_fb[2]            = { NULL, NULL };
 static size_t            s_fb_bytes         = 0;
 static SemaphoreHandle_t s_vsync            = NULL;
@@ -38,8 +38,7 @@ static bool              s_swap_outstanding = false;
 
 /*
  * Exact JD9165 "New Panel" (2026 V2/V3) init sequence for Guition JC1060P470C-I-W-Y rev v3.2.
- * Verified verbatim against NucleoOS-P4 (nv_panel_jd9165.h) and espcontrol (V3 device.yaml),
- * including 0x3A=0x55 (RGB565 COLMOD) before SLPOUT (0x11) and DISPON (0x29).
+ * Byte-identical to biishop/NucleoOS-P4-v3.8 (verified on rev 3.2 hardware).
  */
 static const jd9165_lcd_init_cmd_t s_jd9165_v3_init_cmds[] = {
     {0x30, (const uint8_t[]){0x00}, 1, 0},
@@ -164,14 +163,13 @@ static bool IRAM_ATTR on_dpi_vsync(esp_lcd_panel_handle_t panel,
 
 static void disp_flush_wait_cb(lv_display_t *disp)
 {
-    (void)disp;
-    if (!s_swap_outstanding) {
-        return;
+    if (s_swap_outstanding) {
+        if (xSemaphoreTake(s_vsync, DISP_VSYNC_TIMEOUT) != pdTRUE) {
+            __atomic_store_n(&s_swap_pending, false, __ATOMIC_RELEASE);
+        }
+        s_swap_outstanding = false;
     }
-    if (xSemaphoreTake(s_vsync, DISP_VSYNC_TIMEOUT) != pdTRUE) {
-        __atomic_store_n(&s_swap_pending, false, __ATOMIC_RELEASE);
-    }
-    s_swap_outstanding = false;
+    lv_display_flush_ready(disp);
 }
 
 static void disp_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
@@ -187,7 +185,12 @@ static void disp_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px
     s_swap_t_us = esp_timer_get_time();
     __atomic_store_n(&s_swap_pending, true, __ATOMIC_RELEASE);
     s_swap_outstanding = true;
-    /* Note: LVGL calls disp_flush_wait_cb() before reusing the other buffer */
+}
+
+static void disp_wake_event_cb(lv_event_t *e)
+{
+    (void)e;
+    lvgl_port_task_wake(LVGL_PORT_EVENT_DISPLAY, NULL);
 }
 
 static void touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
@@ -285,13 +288,12 @@ esp_err_t board_jc1060p470c_init(lv_display_t **out_disp, lv_indev_t **out_touch
     };
     ESP_RETURN_ON_ERROR(esp_ldo_acquire_channel(&ldo_cfg, &ldo_mipi_phy), TAG, "MIPI LDO failed");
 
-    /* 2. MIPI-DSI bus: 2 lanes, 750 Mbps, PLLREF clock source (exact rev3.x config) */
-    const esp_lcd_dsi_bus_config_t bus_cfg = {
-        .bus_id             = 0,
-        .num_data_lanes     = 2,
-        .phy_clk_src        = MIPI_DSI_PHY_PLLREF_CLK_SRC_DEFAULT,
-        .lane_bit_rate_mbps = 750,
-    };
+    /* 2. MIPI-DSI bus: exact biishop/NucleoOS-P4-v3.8 rev 3.2 config */
+    esp_lcd_dsi_bus_config_t bus_cfg = {0};
+    bus_cfg.bus_id             = 0;
+    bus_cfg.num_data_lanes     = 2;
+    bus_cfg.phy_clk_src        = MIPI_DSI_PHY_PLLREF_CLK_SRC_DEFAULT;
+    bus_cfg.lane_bit_rate_mbps = 750;
     esp_lcd_dsi_bus_handle_t dsi_bus = NULL;
     ESP_RETURN_ON_ERROR(esp_lcd_new_dsi_bus(&bus_cfg, &dsi_bus), TAG, "DSI bus failed");
 
@@ -300,11 +302,15 @@ esp_err_t board_jc1060p470c_init(lv_display_t **out_disp, lv_indev_t **out_touch
     const esp_lcd_dbi_io_config_t dbi_cfg = JD9165_PANEL_IO_DBI_CONFIG();
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_dbi(dsi_bus, &dbi_cfg, &dbi_io), TAG, "DBI IO failed");
 
-    /* 4. DPI video timing: 52 MHz, 2 framebuffers, DMA2D enabled (verified in espcontrol & NucleoOS-P4) */
-    esp_lcd_dpi_panel_config_t dpi_cfg =
-        JD9165_1024_600_PANEL_60HZ_DPI_CONFIG(LCD_COLOR_FMT_RGB565);
+    /* 4. DPI video timing: explicit zero-init + pixel_format/in_color_format/out_color_format
+     * (verbatim from biishop/NucleoOS-P4-v3.8 nv_hal.cpp — avoids JD9165 macro enum mismatch!) */
+    esp_lcd_dpi_panel_config_t dpi_cfg = {0};
+    dpi_cfg.virtual_channel                 = 0;
     dpi_cfg.dpi_clk_src                     = MIPI_DSI_DPI_CLK_SRC_DEFAULT;
     dpi_cfg.dpi_clock_freq_mhz              = 52;
+    dpi_cfg.pixel_format                    = LCD_COLOR_PIXEL_FORMAT_RGB565;
+    dpi_cfg.in_color_format                 = LCD_COLOR_FMT_RGB565;
+    dpi_cfg.out_color_format                = LCD_COLOR_FMT_RGB565;
     dpi_cfg.num_fbs                         = 2;
     dpi_cfg.video_timing.h_size             = BOARD_LCD_H_RES;
     dpi_cfg.video_timing.v_size             = BOARD_LCD_V_RES;
@@ -314,29 +320,24 @@ esp_err_t board_jc1060p470c_init(lv_display_t **out_disp, lv_indev_t **out_touch
     dpi_cfg.video_timing.vsync_pulse_width  = 2;
     dpi_cfg.video_timing.vsync_back_porch   = 21;
     dpi_cfg.video_timing.vsync_front_porch  = 12;
-    dpi_cfg.flags.use_dma2d                 = true;
+    dpi_cfg.flags.use_dma2d                 = 1;
 
-    jd9165_vendor_config_t vendor_cfg = {
-        .init_cmds = s_jd9165_v3_init_cmds,
-        .init_cmds_size = sizeof(s_jd9165_v3_init_cmds) / sizeof(s_jd9165_v3_init_cmds[0]),
-        .mipi_config = {
-            .dsi_bus = dsi_bus,
-            .dpi_config = &dpi_cfg,
-        },
-    };
+    jd9165_vendor_config_t vendor_cfg = {0};
+    vendor_cfg.init_cmds              = s_jd9165_v3_init_cmds;
+    vendor_cfg.init_cmds_size         = sizeof(s_jd9165_v3_init_cmds) / sizeof(s_jd9165_v3_init_cmds[0]);
+    vendor_cfg.mipi_config.dsi_bus    = dsi_bus;
+    vendor_cfg.mipi_config.dpi_config = &dpi_cfg;
 
-    const esp_lcd_panel_dev_config_t panel_cfg = {
-        .reset_gpio_num = BOARD_LCD_RST_GPIO,
-        .rgb_ele_order  = LCD_RGB_ELEMENT_ORDER_RGB,
-        .data_endian    = LCD_RGB_DATA_ENDIAN_LITTLE,
-        .bits_per_pixel = 16,
-        .flags = { .reset_active_high = 0 },
-        .vendor_config  = &vendor_cfg,
-    };
+    esp_lcd_panel_dev_config_t panel_cfg = {0};
+    panel_cfg.reset_gpio_num          = BOARD_LCD_RST_GPIO;
+    panel_cfg.rgb_ele_order           = LCD_RGB_ELEMENT_ORDER_RGB;
+    panel_cfg.data_endian             = LCD_RGB_DATA_ENDIAN_LITTLE;
+    panel_cfg.bits_per_pixel          = 16;
+    panel_cfg.flags.reset_active_high = 0;
+    panel_cfg.vendor_config           = &vendor_cfg;
 
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_jd9165(dbi_io, &panel_cfg, &s_panel), TAG, "JD9165 new failed");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_reset(s_panel), TAG, "JD9165 reset failed");
-    /* Load-bearing 120 ms settle delay after hardware reset (prevents white screen on warm reboot) */
     vTaskDelay(pdMS_TO_TICKS(120));
     ESP_RETURN_ON_ERROR(esp_lcd_panel_init(s_panel), TAG, "JD9165 init failed");
 
@@ -344,7 +345,7 @@ esp_err_t board_jc1060p470c_init(lv_display_t **out_disp, lv_indev_t **out_touch
     axi_icm_ll_set_dw_gdma_qos_arbiter_prio(0, 0, 15);
     axi_icm_ll_set_dw_gdma_qos_arbiter_prio(1, 0, 15);
 
-    /* 5. Fetch both DPI PSRAM framebuffers, clear to dark navy, flush L2 cache */
+    /* 5. Fetch both DPI PSRAM framebuffers, clear to dark navy, flush cache + present fb0 */
     void *fb0 = NULL, *fb1 = NULL;
     ESP_RETURN_ON_ERROR(esp_lcd_dpi_panel_get_frame_buffer(s_panel, 2, &fb0, &fb1), TAG, "get_fb failed");
     s_fb[0] = (uint8_t *)fb0;
@@ -355,6 +356,7 @@ esp_err_t board_jc1060p470c_init(lv_display_t **out_disp, lv_indev_t **out_touch
     memset(s_fb[1], 0x08, s_fb_bytes);
     esp_cache_msync(s_fb[0], s_fb_bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
     esp_cache_msync(s_fb[1], s_fb_bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+    esp_lcd_panel_draw_bitmap(s_panel, 0, 0, BOARD_LCD_H_RES, BOARD_LCD_V_RES, s_fb[0]);
 
     s_vsync = xSemaphoreCreateBinary();
     ESP_RETURN_ON_FALSE(s_vsync != NULL, ESP_ERR_NO_MEM, TAG, "vsync semaphore failed");
@@ -379,6 +381,8 @@ esp_err_t board_jc1060p470c_init(lv_display_t **out_disp, lv_indev_t **out_touch
             lv_display_set_buffers(disp, s_fb[1], s_fb[0], s_fb_bytes, LV_DISPLAY_RENDER_MODE_DIRECT);
             lv_display_set_flush_cb(disp, disp_flush_cb);
             lv_display_set_flush_wait_cb(disp, disp_flush_wait_cb);
+            lv_display_add_event_cb(disp, disp_wake_event_cb, LV_EVENT_INVALIDATE_AREA, NULL);
+            lv_display_add_event_cb(disp, disp_wake_event_cb, LV_EVENT_REFR_REQUEST, NULL);
         }
         lvgl_port_unlock();
     }
@@ -387,7 +391,7 @@ esp_err_t board_jc1060p470c_init(lv_display_t **out_disp, lv_indev_t **out_touch
     init_shared_i2c_and_touch(disp, out_touch);
     board_set_backlight(88);
 
-    ESP_LOGI(TAG, "JC1060P470C V3 ready (52 MHz, 750 Mbps, 2-FB VSYNC direct)");
+    ESP_LOGI(TAG, "JC1060P470C V3 ready (52 MHz, 750 Mbps, explicit RGB565, ISR cache-safe)");
     if (out_disp) *out_disp = disp;
     return ESP_OK;
 }
