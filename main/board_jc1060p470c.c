@@ -2,7 +2,9 @@
 #include "sophia_config.h"
 
 #include "esp_log.h"
+#include <string.h>
 #include "esp_check.h"
+#include "esp_cache.h"
 #include "esp_ldo_regulator.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_mipi_dsi.h"
@@ -190,8 +192,8 @@ esp_err_t board_jc1060p470c_init(lv_display_t **out_disp, lv_indev_t **out_touch
 
     esp_lcd_dsi_bus_handle_t dsi_bus = NULL;
     esp_lcd_dsi_bus_config_t bus_cfg = JD9165_PANEL_BUS_DSI_2CH_CONFIG();
-    bus_cfg.phy_clk_src        = 0; /* Auto-select XTAL on ESP32-P4 rev v3.x */
-    bus_cfg.lane_bit_rate_mbps = 750;
+    bus_cfg.phy_clk_src        = 0;    /* Auto-select XTAL on ESP32-P4 rev v3.x */
+    bus_cfg.lane_bit_rate_mbps = 1000; /* Plenty of headroom for RGB565 @ 60 MHz (960 Mbps) */
     ESP_RETURN_ON_ERROR(esp_lcd_new_dsi_bus(&bus_cfg, &dsi_bus), TAG, "DSI bus failed");
 
     esp_lcd_panel_io_handle_t dbi_io = NULL;
@@ -200,9 +202,10 @@ esp_err_t board_jc1060p470c_init(lv_display_t **out_disp, lv_indev_t **out_touch
 
     esp_lcd_dpi_panel_config_t dpi_cfg =
         JD9165_1024_600_PANEL_60HZ_DPI_CONFIG(LCD_COLOR_FMT_RGB565);
-    dpi_cfg.num_fbs                         = 2;
+    dpi_cfg.num_fbs                         = 1;
     dpi_cfg.dpi_clk_src                     = 0;
-    dpi_cfg.dpi_clock_freq_mhz              = 48; /* Exact 240/5 MHz -> fixes IDF #19188 azure screen on P4 v3.2 */
+    dpi_cfg.dpi_clock_freq_mhz              = 60; /* Exact 240/4 MHz -> avoids IDF #19188 low-clock stall on P4 v3.2 */
+    dpi_cfg.flags.use_dma2d                 = false;
     dpi_cfg.video_timing.hsync_pulse_width  = 24;
     dpi_cfg.video_timing.hsync_back_porch   = 136;
     dpi_cfg.video_timing.hsync_front_porch  = 160;
@@ -232,18 +235,26 @@ esp_err_t board_jc1060p470c_init(lv_display_t **out_disp, lv_indev_t **out_touch
     ESP_RETURN_ON_ERROR(esp_lcd_panel_init(panel), TAG, "JD9165 init failed");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(panel, true), TAG, "JD9165 disp_on failed");
 
+    /* Clear DPI PSRAM framebuffer to dark cyberpunk navy and flush L2 cache before backlight on */
+    void *fb0 = NULL;
+    if (esp_lcd_dpi_panel_get_frame_buffer(panel, 1, &fb0) == ESP_OK && fb0 != NULL) {
+        size_t fb_bytes = (size_t)BOARD_LCD_H_RES * (size_t)BOARD_LCD_V_RES * 2U;
+        memset(fb0, 0x08, fb_bytes);
+        esp_cache_msync(fb0, fb_bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+    }
+    board_set_backlight(88);
+
     const lvgl_port_cfg_t lvgl_cfg = ESP_LVGL_PORT_INIT_CONFIG();
     ESP_RETURN_ON_ERROR(lvgl_port_init(&lvgl_cfg), TAG, "lvgl_port_init failed");
 
-    /* CRITICAL FIX: When avoid_tearing=true on MIPI-DSI, esp_lvgl_port ONLY registers
-     * on_frame_buf_complete (not on_color_trans_done) and requires full_refresh=true or
-     * direct_mode=true with full-screen buffer_size (H_RES * V_RES). Without direct_mode=true,
-     * lvgl_port_flush_callback never calls lv_display_flush_ready() -> permanent deadlock on frame 1! */
+    /* Deadlock-free partial-copy mode (same model as ESPHome mipi_dsi):
+     * avoid_tearing=false registers on_color_trans_done -> lv_display_flush_ready()
+     * immediately after each strip copy into fb0, with zero VSYNC semaphore blocking. */
     const lvgl_port_display_cfg_t disp_cfg = {
         .io_handle      = dbi_io,
         .panel_handle   = panel,
         .control_handle = NULL,
-        .buffer_size    = BOARD_LCD_H_RES * BOARD_LCD_V_RES,
+        .buffer_size    = BOARD_LCD_H_RES * 80,
         .double_buffer  = true,
         .hres           = BOARD_LCD_H_RES,
         .vres           = BOARD_LCD_V_RES,
@@ -253,20 +264,19 @@ esp_err_t board_jc1060p470c_init(lv_display_t **out_disp, lv_indev_t **out_touch
         .flags    = {
             .buff_dma     = false,
             .buff_spiram  = true,
-            .direct_mode  = true,
+            .direct_mode  = false,
             .full_refresh = false,
             .swap_bytes   = false,
         },
     };
     const lvgl_port_display_dsi_cfg_t disp_dsi_cfg = {
-        .flags = { .avoid_tearing = true },
+        .flags = { .avoid_tearing = false },
     };
 
     lv_display_t *disp = lvgl_port_add_disp_dsi(&disp_cfg, &disp_dsi_cfg);
     ESP_RETURN_ON_FALSE(disp != NULL, ESP_FAIL, TAG, "lvgl_port_add_disp_dsi failed");
 
     init_shared_i2c_and_touch(disp, out_touch);
-    board_set_backlight(88);
 
     if (out_disp) *out_disp = disp;
     return ESP_OK;
