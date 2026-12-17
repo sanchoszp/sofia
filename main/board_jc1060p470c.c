@@ -235,18 +235,28 @@ esp_err_t board_jc1060p470c_init(lv_display_t **out_disp, lv_indev_t **out_touch
     const lvgl_port_cfg_t lvgl_cfg = ESP_LVGL_PORT_INIT_CONFIG();
     ESP_RETURN_ON_ERROR(lvgl_port_init(&lvgl_cfg), TAG, "lvgl_port_init failed");
 
+    /* CRITICAL FIX: When avoid_tearing=true on MIPI-DSI, esp_lvgl_port ONLY registers
+     * on_frame_buf_complete (not on_color_trans_done) and requires full_refresh=true or
+     * direct_mode=true with full-screen buffer_size (H_RES * V_RES). Without direct_mode=true,
+     * lvgl_port_flush_callback never calls lv_display_flush_ready() -> permanent deadlock on frame 1! */
     const lvgl_port_display_cfg_t disp_cfg = {
         .io_handle      = dbi_io,
         .panel_handle   = panel,
         .control_handle = NULL,
-        .buffer_size    = BOARD_LCD_H_RES * 80,
+        .buffer_size    = BOARD_LCD_H_RES * BOARD_LCD_V_RES,
         .double_buffer  = true,
         .hres           = BOARD_LCD_H_RES,
         .vres           = BOARD_LCD_V_RES,
         .monochrome     = false,
         .color_format   = LV_COLOR_FORMAT_RGB565,
         .rotation = { .swap_xy = false, .mirror_x = false, .mirror_y = false },
-        .flags    = { .buff_dma = false, .buff_spiram = true, .swap_bytes = false },
+        .flags    = {
+            .buff_dma     = false,
+            .buff_spiram  = true,
+            .direct_mode  = true,
+            .full_refresh = false,
+            .swap_bytes   = false,
+        },
     };
     const lvgl_port_display_dsi_cfg_t disp_dsi_cfg = {
         .flags = { .avoid_tearing = true },
