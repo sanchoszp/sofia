@@ -32,6 +32,8 @@ static QueueHandle_t s_action_q = NULL;
 static bool s_prev_alert = false;
 static char *s_resp_buf = NULL;
 static int s_skin_idx = 0;
+static volatile bool s_voice_listening = false;
+static volatile bool s_voice_active = false;
 
 typedef struct {
     bool is_pet;
@@ -299,7 +301,8 @@ static void hub_worker_task(void *arg)
         }
 
         int64_t now_ms = esp_timer_get_time() / 1000;
-        if (s_state.wifi_connected && (now_ms - last_poll >= SOPHIA_POLL_MS)) {
+        int poll_int = s_state.ws_online ? 15000 : SOPHIA_POLL_MS;
+        if (s_state.wifi_connected && !s_voice_active && (now_ms - last_poll >= poll_int)) {
             poll_hub_once();
             last_poll = now_ms;
         }
@@ -433,6 +436,8 @@ void net_hub_set_voice_state(const char *state)
     if (!s_state_mux || !state) return;
     xSemaphoreTake(s_state_mux, portMAX_DELAY);
     copy_ascii_clean(s_state.voice_state, sizeof(s_state.voice_state), state, "idle");
+    s_voice_listening = (strcmp(s_state.voice_state, "listening") == 0);
+    s_voice_active    = (strcmp(s_state.voice_state, "idle") != 0);
     xSemaphoreGive(s_state_mux);
 }
 
@@ -506,3 +511,6 @@ void net_hub_set_dj_frame(uint8_t beat, uint8_t energy, const uint8_t bands[12])
     s_state.dj_last_ms = esp_timer_get_time() / 1000;
     xSemaphoreGive(s_state_mux);
 }
+
+bool net_hub_is_listening(void)    { return s_voice_listening; }
+bool net_hub_is_voice_active(void) { return s_voice_active; }

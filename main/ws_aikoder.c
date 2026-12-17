@@ -4,6 +4,7 @@
 #include "audio_es8311.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "esp_log.h"
 #include "esp_heap_caps.h"
@@ -11,16 +12,38 @@
 #include "cJSON.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 
 static const char *TAG = "ws_aikoder";
 
-#define WS_RX_REASM_CAP 16384
-
 static esp_websocket_client_handle_t s_ws = NULL;
 static volatile bool s_ws_connected = false;
-static uint8_t *s_rx_buf = NULL;
-static size_t   s_rx_len = 0;
-static uint8_t  s_rx_op  = 0;
+static SemaphoreHandle_t s_ws_tx_mux = NULL;
+static uint8_t s_cur_audio_kind = 0;
+
+static void ws_send_text_safe(const char *txt, int len)
+{
+    if (!s_ws || !s_ws_connected || !s_ws_tx_mux || !txt || len <= 0) return;
+    if (!esp_websocket_client_is_connected(s_ws)) return;
+    if (xSemaphoreTake(s_ws_tx_mux, pdMS_TO_TICKS(5000)) == pdTRUE) {
+        if (s_ws_connected && esp_websocket_client_is_connected(s_ws)) {
+            esp_websocket_client_send_text(s_ws, txt, len, pdMS_TO_TICKS(5000));
+        }
+        xSemaphoreGive(s_ws_tx_mux);
+    }
+}
+
+static void ws_send_bin_safe(const uint8_t *buf, int len)
+{
+    if (!s_ws || !s_ws_connected || !s_ws_tx_mux || !buf || len <= 0) return;
+    if (!esp_websocket_client_is_connected(s_ws)) return;
+    if (xSemaphoreTake(s_ws_tx_mux, pdMS_TO_TICKS(5000)) == pdTRUE) {
+        if (s_ws_connected && esp_websocket_client_is_connected(s_ws)) {
+            esp_websocket_client_send_bin(s_ws, (const char *)buf, len, pdMS_TO_TICKS(5000));
+        }
+        xSemaphoreGive(s_ws_tx_mux);
+    }
+}
 
 static void send_hello_packet(void)
 {
@@ -43,7 +66,7 @@ static void send_hello_packet(void)
     char *txt = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (txt) {
-        esp_websocket_client_send_text(s_ws, txt, (int)strlen(txt), pdMS_TO_TICKS(500));
+        ws_send_text_safe(txt, (int)strlen(txt));
         ESP_LOGI(TAG, "Sent hello: %s", txt);
         free(txt);
     }
@@ -114,23 +137,6 @@ static void handle_text_frame(const char *txt, size_t len)
     cJSON_Delete(root);
 }
 
-static void handle_binary_frame(const uint8_t *data, size_t len)
-{
-    if (!data || len < 2) return;
-    uint8_t tag = data[0];
-    if (tag == 0x02 || tag == 0x03) {
-        /* 24 kHz mono s16le PCM: 0x02 = Sophia voice, 0x03 = music / siren / chime */
-        size_t pcm_bytes = len - 1;
-        size_t samples = pcm_bytes / 2;
-        if (samples > 0) {
-            audio_es8311_push_pcm24k((const int16_t *)(data + 1), samples);
-        }
-    } else if (tag == 0x04 && len >= 15) {
-        /* DJ WASAPI live spectrum: [0x04][beat][energy][12 bands] */
-        net_hub_set_dj_frame(data[1], data[2], &data[3]);
-    }
-}
-
 static void ws_event_handler(void *handler_args, esp_event_base_t base,
                              int32_t event_id, void *event_data)
 {
@@ -151,43 +157,27 @@ static void ws_event_handler(void *handler_args, esp_event_base_t base,
             s_ws_connected = false;
             net_hub_set_ws_online(false);
             net_hub_set_voice_state("idle");
-            s_rx_len = 0;
+            s_cur_audio_kind = 0;
             break;
 
         case WEBSOCKET_EVENT_DATA:
             if (!d || d->data_len <= 0) break;
-            if (d->op_code == 0x08 || d->op_code == 0x09 || d->op_code == 0x0A) {
-                /* Close / Ping / Pong control frames */
-                break;
-            }
-
-            /* Fast path: complete single-chunk frame */
-            if (d->payload_offset == 0 && d->data_len == d->payload_len) {
-                if (d->op_code == 0x01) {
-                    handle_text_frame((const char *)d->data_ptr, (size_t)d->data_len);
-                } else if (d->op_code == 0x02) {
-                    handle_binary_frame((const uint8_t *)d->data_ptr, (size_t)d->data_len);
+            if ((d->op_code == 0x02 || d->op_code == 0x00) && d->data_len > 0) {
+                /* Exact AiKoder streaming binary handler (handles multi-fragment TCP cleanly) */
+                const uint8_t *ptr = (const uint8_t *)d->data_ptr;
+                size_t len = (size_t)d->data_len;
+                if (d->payload_offset == 0) {
+                    s_cur_audio_kind = ptr[0];
+                    ptr += 1;
+                    len -= 1;
                 }
-                break;
-            }
-
-            /* Multi-chunk reassembly in PSRAM */
-            if (!s_rx_buf) break;
-            if (d->payload_offset == 0) {
-                s_rx_len = 0;
-                s_rx_op  = d->op_code;
-            }
-            if ((size_t)d->payload_offset + (size_t)d->data_len <= WS_RX_REASM_CAP) {
-                memcpy(s_rx_buf + d->payload_offset, d->data_ptr, (size_t)d->data_len);
-                s_rx_len = (size_t)d->payload_offset + (size_t)d->data_len;
-            }
-            if (s_rx_len >= (size_t)d->payload_len) {
-                if (s_rx_op == 0x01) {
-                    handle_text_frame((const char *)s_rx_buf, s_rx_len);
-                } else if (s_rx_op == 0x02) {
-                    handle_binary_frame(s_rx_buf, s_rx_len);
+                if ((s_cur_audio_kind == 0x02 || s_cur_audio_kind == 0x03) && len >= 2) {
+                    audio_es8311_push_pcm24k((const int16_t *)ptr, len / 2);
+                } else if (s_cur_audio_kind == 0x04 && len >= 14) {
+                    net_hub_set_dj_frame(ptr[0], ptr[1], ptr + 2);
                 }
-                s_rx_len = 0;
+            } else if (d->op_code == 0x01 && d->data_len > 0) {
+                handle_text_frame((const char *)d->data_ptr, (size_t)d->data_len);
             }
             break;
 
@@ -199,42 +189,44 @@ static void ws_event_handler(void *handler_args, esp_event_base_t base,
 static void ws_mic_task(void *arg)
 {
     (void)arg;
-    /* [0x01][480 samples @ 16kHz s16le = 960 bytes] = 961 bytes (30ms) */
-    uint8_t *pkt = (uint8_t *)heap_caps_malloc(1 + 480 * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!pkt) {
-        ESP_LOGE(TAG, "Mic packet buffer alloc failed");
-        vTaskDelete(NULL);
-        return;
-    }
-    pkt[0] = 0x01;
+    /* Exact AiKoder batching: accumulate 2 chunks (960 samples = 60ms = 1920B)
+     * in internal DRAM to halve Wi-Fi/SDIO TX bursts and prevent socket stalls. */
+    static uint8_t s_tx_batch[1 + 960 * 2];
+    size_t batch_samples = 0;
+    s_tx_batch[0] = 0x01;
 
     while (1) {
         if (!s_ws_connected || !audio_es8311_mic_ready()) {
+            batch_samples = 0;
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
         }
 
-        sophia_state_t st;
-        net_hub_get_state(&st);
-        bool want_mic = (strcmp(st.voice_state, "listening") == 0);
-
-        /* Half-duplex echo guard: pause mic uplink while onboard speaker is playing */
-        if (want_mic && !audio_es8311_is_playing()) {
-            size_t n = audio_es8311_read_mic16k((int16_t *)(pkt + 1), 480);
-            if (n > 0 && s_ws_connected) {
-                esp_websocket_client_send_bin(s_ws, (const char *)pkt,
-                                              (int)(1 + n * 2), pdMS_TO_TICKS(100));
+        if (net_hub_is_listening() && !audio_es8311_is_playing()) {
+            size_t n = audio_es8311_read_mic16k(
+                (int16_t *)(s_tx_batch + 1 + batch_samples * 2), 480);
+            if (n > 0) {
+                batch_samples += n;
+                if (batch_samples >= 960) {
+                    if (s_ws_connected && net_hub_is_listening()) {
+                        ws_send_bin_safe(s_tx_batch, (int)(1 + batch_samples * 2));
+                    }
+                    batch_samples = 0;
+                }
+            } else {
+                vTaskDelay(pdMS_TO_TICKS(10));
             }
         } else {
+            batch_samples = 0;
             vTaskDelay(pdMS_TO_TICKS(25));
         }
+        vTaskDelay(1);
     }
 }
 
 static void ws_supervisor_task(void *arg)
 {
     (void)arg;
-    /* Wait until Wi-Fi gets an IP */
     while (1) {
         sophia_state_t st;
         net_hub_get_state(&st);
@@ -247,13 +239,19 @@ static void ws_supervisor_task(void *arg)
     snprintf(uri, sizeof(uri), "ws://%s:%d/ws/device", cfg->hub_host, cfg->hub_port);
     ESP_LOGI(TAG, "Connecting AiKoder WebSocket: %s", uri);
 
+    /* Exact proven AiKoder WebSocket config from aikoder-gemini-client/main/main.cc */
     esp_websocket_client_config_t ws_cfg = {
         .uri                     = uri,
-        .buffer_size             = 8192,
-        .reconnect_timeout_ms    = 3000,
-        .network_timeout_ms      = 10000,
+        .reconnect_timeout_ms    = 1000,
+        .network_timeout_ms      = 5000,
+        .ping_interval_sec       = 20,
         .disable_pingpong_discon = true,
-        .task_stack              = 6144,
+        .keep_alive_enable       = true,
+        .keep_alive_idle         = 15,
+        .keep_alive_interval     = 5,
+        .keep_alive_count        = 3,
+        .buffer_size             = 4096,
+        .task_stack              = 8192,
         .task_prio               = 5,
     };
 
@@ -272,11 +270,11 @@ static void ws_supervisor_task(void *arg)
 
 esp_err_t ws_aikoder_start(void)
 {
-    s_rx_buf = (uint8_t *)heap_caps_malloc(WS_RX_REASM_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!s_rx_buf) return ESP_ERR_NO_MEM;
+    s_ws_tx_mux = xSemaphoreCreateMutex();
+    if (!s_ws_tx_mux) return ESP_ERR_NO_MEM;
 
     xTaskCreatePinnedToCore(ws_supervisor_task, "ws_sup", 4096, NULL, 4, NULL, 0);
-    xTaskCreatePinnedToCore(ws_mic_task,        "ws_mic", 4096, NULL, 4, NULL, 0);
+    xTaskCreatePinnedToCore(ws_mic_task,        "ws_mic", 8192, NULL, 5, NULL, 0);
     return ESP_OK;
 }
 
@@ -290,7 +288,7 @@ void ws_aikoder_toggle_talk(void)
     if (!s_ws || !s_ws_connected) return;
     audio_es8311_play(SOPHIA_SFX_WAKE);
     const char *msg = "{\"type\":\"button\",\"action\":\"toggle\"}";
-    esp_websocket_client_send_text(s_ws, msg, (int)strlen(msg), pdMS_TO_TICKS(300));
+    ws_send_text_safe(msg, (int)strlen(msg));
 }
 
 void ws_aikoder_start_session(void)
@@ -298,12 +296,12 @@ void ws_aikoder_start_session(void)
     if (!s_ws || !s_ws_connected) return;
     audio_es8311_play(SOPHIA_SFX_WAKE);
     const char *msg = "{\"type\":\"session_start\"}";
-    esp_websocket_client_send_text(s_ws, msg, (int)strlen(msg), pdMS_TO_TICKS(300));
+    ws_send_text_safe(msg, (int)strlen(msg));
 }
 
 void ws_aikoder_stop_session(void)
 {
     if (!s_ws || !s_ws_connected) return;
     const char *msg = "{\"type\":\"session_stop\"}";
-    esp_websocket_client_send_text(s_ws, msg, (int)strlen(msg), pdMS_TO_TICKS(300));
+    ws_send_text_safe(msg, (int)strlen(msg));
 }

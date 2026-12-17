@@ -377,7 +377,7 @@ esp_err_t audio_es8311_init(i2c_master_bus_handle_t i2c_bus)
     if (!s_ring || !s_ring_mux) return ESP_ERR_NO_MEM;
 
     s_ready = true;
-    xTaskCreatePinnedToCore(audio_play_task, "sophia_audio", 4096, NULL, 5, NULL, 1);
+    xTaskCreatePinnedToCore(audio_play_task, "sophia_audio", 6144, NULL, 5, NULL, 1);
     ESP_LOGI(TAG, "ES8311 full-duplex ready (PA GPIO %d, MIC DIN GPIO %d, mic=%s)",
              BOARD_AUDIO_PA_GPIO, BOARD_I2S_DIN_GPIO, s_mic_ok ? "OK" : "OFF");
     return ESP_OK;

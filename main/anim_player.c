@@ -261,7 +261,7 @@ esp_err_t anim_player_start(void)
         return ESP_ERR_NO_MEM;
     }
 
-    xTaskCreatePinnedToCore(anim_player_task, "sophia_anim", 6144, NULL, 3, NULL, 1);
+    xTaskCreatePinnedToCore(anim_player_task, "sophia_anim", 6144, NULL, 2, NULL, 1);
     ESP_LOGI(TAG, "HW-JPEG 25fps MJPEG animation player ready (out=%u B x2)", (unsigned)s_out_cap);
     return ESP_OK;
 }

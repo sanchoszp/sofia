@@ -48,6 +48,8 @@ typedef struct {
 
 esp_err_t net_hub_start(void);
 void net_hub_get_state(sophia_state_t *out);
+bool net_hub_is_listening(void);
+bool net_hub_is_voice_active(void);
 void net_hub_send_action(const char *action_name);
 void net_hub_send_pet(void);
 void net_hub_trigger_poll(void);
