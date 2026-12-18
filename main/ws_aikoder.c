@@ -101,7 +101,7 @@ static void send_hello_packet(void)
     cJSON *root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "type", "hello");
     cJSON_AddStringToObject(root, "device", "Sophia-P4-V3");
-    cJSON_AddStringToObject(root, "fw", "r22");
+    cJSON_AddStringToObject(root, "fw", "r23");
     cJSON_AddBoolToObject(root, "ota", true);
     cJSON_AddBoolToObject(root, "wakeword", s_wakeword_ready);
     cJSON_AddBoolToObject(root, "sd_ok", sd_storage_is_mounted());
@@ -354,7 +354,6 @@ static void ws_mic_task(void *arg)
                     if (now_ms - last_wake_ms > 2000) {
                         last_wake_ms = now_ms;
                         ESP_LOGI(TAG, "Wake word 'Sophia' detected! Starting voice session.");
-                        if (wakenet->clean) wakenet->clean(wn_data);
                         wn_acc_len = 0;
                         ws_aikoder_toggle_talk();
                         break;
