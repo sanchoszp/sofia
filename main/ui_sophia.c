@@ -631,10 +631,11 @@ static void ui_anim_cb(lv_timer_t *t)
     lv_obj_set_style_border_color(s_ui.pill_status, pill_col, 0);
     lv_obj_set_style_text_color(s_ui.lbl_status, pill_col, 0);
 
-    char hw[64];
-    snprintf(hw, sizeof(hw), "SD:%s WS:%s CAM:%s",
+    char hw[80];
+    snprintf(hw, sizeof(hw), "SD:%s WS:%s WW:%s CAM:%s",
              sd_storage_is_mounted() ? (anim_player_is_active() ? "25F" : "OK") : "--",
              st.ws_online ? "OK" : "--",
+             ws_aikoder_wakeword_ready() ? "OK" : "--",
              camera_ov02c10_is_ready() ? (cam_on ? "LIVE" : "OK") : "--");
     lv_label_set_text(s_ui.lbl_hw_badges, hw);
 
@@ -712,9 +713,9 @@ void ui_sophia_init(lv_display_t *disp)
     lv_obj_set_pos(s_ui.lbl_weather, 376, 18);
 
     s_ui.lbl_hw_badges = lv_label_create(hdr);
-    lv_label_set_text(s_ui.lbl_hw_badges, "SD:-- WS:-- CAM:--");
+    lv_label_set_text(s_ui.lbl_hw_badges, "SD:-- WS:-- WW:-- CAM:--");
     lv_obj_set_style_text_font(s_ui.lbl_hw_badges, &lv_font_montserrat_14, 0);
-    lv_obj_set_pos(s_ui.lbl_hw_badges, 640, 22);
+    lv_obj_set_pos(s_ui.lbl_hw_badges, 594, 22);
 
     s_ui.lbl_clock = lv_label_create(hdr);
     lv_label_set_text(s_ui.lbl_clock, "--:--");

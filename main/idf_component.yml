@@ -15,3 +15,5 @@ dependencies:
     version: "*"
   espressif/esp_wifi_remote:
     version: "*"
+  espressif/esp-sr:
+    version: "^2.6.0"

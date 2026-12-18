@@ -23,7 +23,7 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(ret);
 
-    ESP_LOGI(TAG, "Starting Sophia P4-V3 r21 (Wi-Fi OTA + Rotating 25fps Anim + OV02C10 Cam + microSD)");
+    ESP_LOGI(TAG, "Starting Sophia P4-V3 r22 (WakeWord Sophia + Clean I2S Audio + Wi-Fi OTA + 25fps Anim)");
 
     /* 1. Mount microSD first so /sdcard/config.json overrides Wi-Fi, Hub, volume & skins */
     sd_storage_init();
@@ -49,14 +49,14 @@ void app_main(void)
 
     audio_es8311_play(SOPHIA_SFX_BOOT);
 
-    /* 6. Start Wi-Fi + HTTP Living Core sync + AiKoder WebSocket (/ws/device) */
+    /* 6. Start Wi-Fi + HTTP Living Core sync + AiKoder WebSocket + WakeNet9 */
     ESP_ERROR_CHECK(net_hub_start());
     ESP_ERROR_CHECK(ws_aikoder_start());
 
     /* 7. Confirm OTA slot valid now that display, audio, SD & network all initialized cleanly */
     ota_updater_confirm_boot();
 
-    ESP_LOGI(TAG, "Sophia P4-V3 r21 ready (SD=%s, clips=%d, skins=%d, cam=%s)",
+    ESP_LOGI(TAG, "Sophia P4-V3 r22 ready (SD=%s, clips=%d, skins=%d, cam=%s)",
              sd_storage_is_mounted() ? "OK" : "NONE",
              anim_player_clip_count(),
              sd_storage_skin_count(),

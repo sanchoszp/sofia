@@ -17,14 +17,58 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 
+/* ESP-SR WakeNet9 ("Sophia") */
+#include "esp_wn_iface.h"
+#include "esp_wn_models.h"
+#include "model_path.h"
+
 static const char *TAG = "ws_aikoder";
 
 static esp_websocket_client_handle_t s_ws = NULL;
 static volatile bool s_ws_connected = false;
+static volatile bool s_wakeword_ready = false;
 static volatile bool s_toggle_pending = false;
 static volatile int64_t s_last_toggle_ms = 0;
 static SemaphoreHandle_t s_ws_tx_mux = NULL;
 static uint8_t s_cur_audio_kind = 0;
+
+/* Leftover odd-byte carry across fragmented WebSocket binary frames */
+static uint8_t s_pcm_odd_byte = 0;
+static bool    s_pcm_has_odd  = false;
+
+static void push_pcm_bytes_aligned(const uint8_t *ptr, size_t len)
+{
+    if (!ptr || len == 0) return;
+
+    int16_t aligned[512];
+    size_t out_n = 0;
+
+    if (s_pcm_has_odd) {
+        aligned[out_n++] = (int16_t)((uint16_t)s_pcm_odd_byte | ((uint16_t)ptr[0] << 8));
+        ptr += 1;
+        len -= 1;
+        s_pcm_has_odd = false;
+    }
+
+    while (len >= 2) {
+        aligned[out_n++] = (int16_t)((uint16_t)ptr[0] | ((uint16_t)ptr[1] << 8));
+        ptr += 2;
+        len -= 2;
+        if (out_n == 512) {
+            audio_es8311_push_pcm24k(aligned, out_n);
+            out_n = 0;
+        }
+    }
+
+    if (out_n > 0) {
+        audio_es8311_push_pcm24k(aligned, out_n);
+    }
+
+    if (len == 1) {
+        s_pcm_odd_byte = ptr[0];
+        s_pcm_has_odd = true;
+    }
+}
 
 static void ws_send_text_safe(const char *txt, int len)
 {
@@ -57,8 +101,9 @@ static void send_hello_packet(void)
     cJSON *root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "type", "hello");
     cJSON_AddStringToObject(root, "device", "Sophia-P4-V3");
-    cJSON_AddStringToObject(root, "fw", "r21");
+    cJSON_AddStringToObject(root, "fw", "r22");
     cJSON_AddBoolToObject(root, "ota", true);
+    cJSON_AddBoolToObject(root, "wakeword", s_wakeword_ready);
     cJSON_AddBoolToObject(root, "sd_ok", sd_storage_is_mounted());
     cJSON_AddNumberToObject(root, "clips", anim_player_clip_count());
 
@@ -139,6 +184,7 @@ static void handle_text_frame(const char *txt, size_t len)
             net_hub_trigger_tg_flash();
         }
     } else if (strcmp(type, "clear_audio") == 0) {
+        s_pcm_has_odd = false;
         audio_es8311_clear_playback();
     } else if (strcmp(type, "ota") == 0) {
         const cJSON *u = cJSON_GetObjectItemCaseSensitive(root, "url");
@@ -162,6 +208,7 @@ static void ws_event_handler(void *handler_args, esp_event_base_t base,
         case WEBSOCKET_EVENT_CONNECTED:
             ESP_LOGI(TAG, "WebSocket connected to CyberGirl Hub (/ws/device)");
             s_ws_connected = true;
+            s_pcm_has_odd = false;
             net_hub_set_ws_online(true);
             send_hello_packet();
             break;
@@ -169,6 +216,7 @@ static void ws_event_handler(void *handler_args, esp_event_base_t base,
         case WEBSOCKET_EVENT_DISCONNECTED:
             ESP_LOGW(TAG, "WebSocket disconnected");
             s_ws_connected = false;
+            s_pcm_has_odd = false;
             net_hub_set_ws_online(false);
             net_hub_set_voice_state("idle");
             s_cur_audio_kind = 0;
@@ -177,16 +225,17 @@ static void ws_event_handler(void *handler_args, esp_event_base_t base,
         case WEBSOCKET_EVENT_DATA:
             if (!d || d->data_len <= 0) break;
             if ((d->op_code == 0x02 || d->op_code == 0x00) && d->data_len > 0) {
-                /* Exact AiKoder streaming binary handler (handles multi-fragment TCP cleanly) */
+                /* Multi-fragment binary handler with odd-byte carry (prevents s16le byte-swap buzz) */
                 const uint8_t *ptr = (const uint8_t *)d->data_ptr;
                 size_t len = (size_t)d->data_len;
                 if (d->payload_offset == 0) {
                     s_cur_audio_kind = ptr[0];
+                    s_pcm_has_odd = false;
                     ptr += 1;
                     len -= 1;
                 }
-                if ((s_cur_audio_kind == 0x02 || s_cur_audio_kind == 0x03) && len >= 2) {
-                    audio_es8311_push_pcm24k((const int16_t *)ptr, len / 2);
+                if ((s_cur_audio_kind == 0x02 || s_cur_audio_kind == 0x03) && len > 0) {
+                    push_pcm_bytes_aligned(ptr, len);
                 } else if (s_cur_audio_kind == 0x04 && len >= 14) {
                     net_hub_set_dj_frame(ptr[0], ptr[1], ptr + 2);
                 }
@@ -209,6 +258,50 @@ static void ws_mic_task(void *arg)
     size_t batch_samples = 0;
     s_tx_batch[0] = 0x01;
 
+    /* Initialize ESP-SR WakeNet9 ("Sophia") from flash "model" partition */
+    srmodel_list_t *models = NULL;
+    const esp_wn_iface_t *wakenet = NULL;
+    model_iface_data_t *wn_data = NULL;
+    int wn_chunk = 480;
+    int16_t *wn_acc = NULL;
+    size_t wn_acc_cap = 0;
+    size_t wn_acc_len = 0;
+    int64_t last_wake_ms = 0;
+
+    if (audio_es8311_mic_ready()) {
+        models = esp_srmodel_init("model");
+        if (models) {
+            char *model_name = esp_srmodel_filter(models, ESP_WN_PREFIX, "sophia");
+            if (!model_name) {
+                model_name = esp_srmodel_filter(models, ESP_WN_PREFIX, NULL);
+            }
+            if (model_name) {
+                wakenet = esp_wn_handle_from_name(model_name);
+                if (wakenet) {
+                    wn_data = wakenet->create(model_name, DET_MODE_90);
+                    if (wn_data) {
+                        wn_chunk = wakenet->get_samp_chunksize(wn_data);
+                        if (wn_chunk < 160 || wn_chunk > 2048) wn_chunk = 480;
+                        wn_acc_cap = (size_t)wn_chunk + 512;
+                        wn_acc = (int16_t *)heap_caps_malloc(wn_acc_cap * sizeof(int16_t),
+                                                             MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+                        if (!wn_acc) {
+                            wn_acc = (int16_t *)malloc(wn_acc_cap * sizeof(int16_t));
+                        }
+                        if (wn_acc) {
+                            s_wakeword_ready = true;
+                            ESP_LOGI(TAG, "WakeNet9 active: %s (chunk=%d @ %d Hz)",
+                                     model_name, wn_chunk, wakenet->get_samp_rate(wn_data));
+                        }
+                    }
+                }
+            }
+        }
+        if (!s_wakeword_ready) {
+            ESP_LOGW(TAG, "WakeNet9 unavailable (check 'model' partition / srmodels.bin)");
+        }
+    }
+
     while (1) {
         if (s_toggle_pending && s_ws_connected) {
             s_toggle_pending = false;
@@ -219,11 +312,13 @@ static void ws_mic_task(void *arg)
 
         if (!s_ws_connected || !audio_es8311_mic_ready()) {
             batch_samples = 0;
+            wn_acc_len = 0;
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
         }
 
         if (net_hub_is_listening() && !audio_es8311_is_playing()) {
+            wn_acc_len = 0;
             size_t n = audio_es8311_read_mic16k(
                 (int16_t *)(s_tx_batch + 1 + batch_samples * 2), 480);
             if (n > 0) {
@@ -237,8 +332,38 @@ static void ws_mic_task(void *arg)
             } else {
                 vTaskDelay(pdMS_TO_TICKS(10));
             }
+        } else if (s_wakeword_ready && !net_hub_is_voice_active() &&
+                   !audio_es8311_is_playing() && !ota_updater_is_active()) {
+            /* Idle hands-free Wake Word listening ("Sophia") */
+            batch_samples = 0;
+            if (wn_acc_len + 480 <= wn_acc_cap) {
+                size_t n = audio_es8311_read_mic16k(wn_acc + wn_acc_len, 480);
+                wn_acc_len += n;
+            } else {
+                wn_acc_len = 0;
+            }
+
+            while (wn_acc_len >= (size_t)wn_chunk) {
+                wakenet_state_t res = wakenet->detect(wn_data, wn_acc);
+                wn_acc_len -= (size_t)wn_chunk;
+                if (wn_acc_len > 0) {
+                    memmove(wn_acc, wn_acc + wn_chunk, wn_acc_len * sizeof(int16_t));
+                }
+                if (res == WAKENET_DETECTED) {
+                    int64_t now_ms = esp_timer_get_time() / 1000;
+                    if (now_ms - last_wake_ms > 2000) {
+                        last_wake_ms = now_ms;
+                        ESP_LOGI(TAG, "Wake word 'Sophia' detected! Starting voice session.");
+                        if (wakenet->clean) wakenet->clean(wn_data);
+                        wn_acc_len = 0;
+                        ws_aikoder_toggle_talk();
+                        break;
+                    }
+                }
+            }
         } else {
             batch_samples = 0;
+            wn_acc_len = 0;
             vTaskDelay(pdMS_TO_TICKS(25));
         }
         vTaskDelay(1);
@@ -294,14 +419,19 @@ esp_err_t ws_aikoder_start(void)
     s_ws_tx_mux = xSemaphoreCreateMutex();
     if (!s_ws_tx_mux) return ESP_ERR_NO_MEM;
 
-    xTaskCreatePinnedToCore(ws_supervisor_task, "ws_sup", 4096, NULL, 4, NULL, 0);
-    xTaskCreatePinnedToCore(ws_mic_task,        "ws_mic", 8192, NULL, 5, NULL, 0);
+    xTaskCreatePinnedToCore(ws_supervisor_task, "ws_sup", 4096,  NULL, 4, NULL, 0);
+    xTaskCreatePinnedToCore(ws_mic_task,        "ws_mic", 16384, NULL, 5, NULL, 0);
     return ESP_OK;
 }
 
 bool ws_aikoder_is_connected(void)
 {
     return s_ws_connected;
+}
+
+bool ws_aikoder_wakeword_ready(void)
+{
+    return s_wakeword_ready;
 }
 
 void ws_aikoder_toggle_talk(void)

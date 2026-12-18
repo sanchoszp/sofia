@@ -19,6 +19,12 @@ static const char *TAG = "audio_es8311";
 #define PCM_RING_SAMPLES (128 * 1024)
 #define PCM_RING_MASK    (PCM_RING_SAMPLES - 1)
 
+/* 20 ms playback frame @ 24 kHz, 80 ms jitter pre-buffer */
+#define PLAY_CHUNK_SAMPLES  480
+#define PREBUF_MIN_SAMPLES  1920
+#define FADE_IN_SAMPLES     72   /* 3 ms linear fade-in */
+#define FADE_OUT_SAMPLES    48   /* 2 ms linear ramp to zero on gap */
+
 static bool s_ready = false;
 static bool s_mic_ok = false;
 static volatile bool s_playing = false;
@@ -44,9 +50,19 @@ static esp_err_t es_write_reg(uint8_t reg, uint8_t val)
     return i2c_master_transmit(s_es_dev, buf, sizeof(buf), 100);
 }
 
+/* Map 0..100% cleanly to ES8311 DAC reg 0x32:
+ * 0x00 = mute (-95.5 dB), 0xBF (191) = exact 0 dB (zero internal digital overdrive).
+ * Previous (vol * 255 / 100) drove 0xCC (+6.5 dB) at 80% causing harsh clipping. */
+static uint8_t es8311_vol_reg(int vol_0_100)
+{
+    if (vol_0_100 <= 0) return 0x00;
+    if (vol_0_100 > 100) vol_0_100 = 100;
+    return (uint8_t)(111 + (vol_0_100 * 80) / 100); /* -40 dB .. 0 dB */
+}
+
 static esp_err_t es8311_hw_setup(int vol_0_100, int mic_gain_db)
 {
-    uint8_t dac_vol = (uint8_t)((vol_0_100 * 255) / 100);
+    uint8_t dac_vol = es8311_vol_reg(vol_0_100);
     int gain_step = mic_gain_db / 6;
     if (gain_step < 0) gain_step = 0;
     if (gain_step > 7) gain_step = 7;
@@ -74,7 +90,7 @@ static esp_err_t es8311_hw_setup(int vol_0_100, int mic_gain_db)
         { 0x16, (uint8_t)gain_step }, /* ADC mic gain scale (0..42dB) */
         { 0x17, 0xE8 }, /* ADC digital volume (+20dB for room mic) */
         { 0x1C, 0x6A }, /* ADC EQ bypass + digital DC offset cancel */
-        { 0x32, dac_vol }, /* DAC volume */
+        { 0x32, dac_vol }, /* DAC volume (0..0 dB max, never overdriven) */
         { 0x37, 0x08 }, /* DAC ramp rate / EQ bypass */
     };
 
@@ -89,9 +105,7 @@ static esp_err_t es8311_hw_setup(int vol_0_100, int mic_gain_db)
 void audio_es8311_set_volume(int vol_0_100)
 {
     if (!s_ready) return;
-    if (vol_0_100 < 0) vol_0_100 = 0;
-    if (vol_0_100 > 100) vol_0_100 = 100;
-    es_write_reg(0x32, (uint8_t)((vol_0_100 * 255) / 100));
+    es_write_reg(0x32, es8311_vol_reg(vol_0_100));
 }
 
 void audio_es8311_set_mic_gain(int gain_db)
@@ -198,32 +212,97 @@ void audio_es8311_play(sophia_sfx_t sfx)
     }
 }
 
+static size_t ring_available(void)
+{
+    size_t avail = 0;
+    if (xSemaphoreTake(s_ring_mux, pdMS_TO_TICKS(10)) == pdTRUE) {
+        avail = (size_t)(s_ring_wr - s_ring_rd);
+        xSemaphoreGive(s_ring_mux);
+    }
+    return avail;
+}
+
 static void audio_play_task(void *arg)
 {
     (void)arg;
-    const size_t chunk_samples = 480; /* 20 ms @ 24 kHz */
-    int16_t *stereo = (int16_t *)heap_caps_malloc(chunk_samples * 2 * sizeof(int16_t),
-                                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    /* Keep staging buffer in internal DRAM so 25fps PSRAM video blits never stall I2S DMA */
+    int16_t *stereo = (int16_t *)heap_caps_malloc(PLAY_CHUNK_SAMPLES * 2 * sizeof(int16_t),
+                                                  MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!stereo) {
+        stereo = (int16_t *)heap_caps_malloc(PLAY_CHUNK_SAMPLES * 2 * sizeof(int16_t),
+                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
     if (!stereo) {
         ESP_LOGE(TAG, "Failed to alloc playback staging buffer");
         vTaskDelete(NULL);
         return;
     }
 
-    int idle_ticks = 0;
     bool pa_on = false;
+    bool stream_active = false;
+    bool need_fade_in = false;
+    int  silent_frames = 0;
+    int16_t last_sample = 0;
 
     while (1) {
+        /* 1. When idle, wait for 80 ms jitter pre-buffer (or short SFX completion) */
+        if (!stream_active) {
+            size_t used = ring_available();
+            if (used == 0) {
+                s_playing = false;
+                s_out_level = 0;
+                vTaskDelay(pdMS_TO_TICKS(10));
+                continue;
+            }
+            if (used < PREBUF_MIN_SAMPLES) {
+                size_t prev = used;
+                int waited_ms = 0;
+                int steady_ticks = 0;
+                while (waited_ms < 80) {
+                    vTaskDelay(pdMS_TO_TICKS(10));
+                    waited_ms += 10;
+                    used = ring_available();
+                    if (used >= PREBUF_MIN_SAMPLES) break;
+                    if (used == prev) {
+                        steady_ticks++;
+                        if (steady_ticks >= 3) break; /* short chime done pushing */
+                    } else {
+                        steady_ticks = 0;
+                        prev = used;
+                    }
+                }
+            }
+            if (ring_available() == 0) continue;
+
+            if (!pa_on) {
+                /* Pre-load one silent frame before enabling PA to avoid turn-on pop */
+                memset(stereo, 0, PLAY_CHUNK_SAMPLES * 2 * sizeof(int16_t));
+                size_t w0 = 0;
+                i2s_channel_write(s_tx_chan, stereo, PLAY_CHUNK_SAMPLES * 4, &w0, pdMS_TO_TICKS(50));
+                gpio_set_level(BOARD_AUDIO_PA_GPIO, 1);
+                pa_on = true;
+                vTaskDelay(pdMS_TO_TICKS(6));
+            }
+            stream_active = true;
+            need_fade_in = true;
+            silent_frames = 0;
+            last_sample = 0;
+        }
+
+        /* 2. Pop up to 480 samples (20 ms) from ring buffer */
         size_t avail = 0;
         if (xSemaphoreTake(s_ring_mux, pdMS_TO_TICKS(10)) == pdTRUE) {
             uint32_t wr = s_ring_wr;
             uint32_t rd = s_ring_rd;
             avail = (size_t)(wr - rd);
-            if (avail > chunk_samples) avail = chunk_samples;
+            if (avail > PLAY_CHUNK_SAMPLES) avail = PLAY_CHUNK_SAMPLES;
             if (avail > 0) {
                 int64_t sum_abs = 0;
                 for (size_t i = 0; i < avail; i++) {
                     int16_t v = s_ring[(rd + i) & PCM_RING_MASK];
+                    if (need_fade_in && i < FADE_IN_SAMPLES) {
+                        v = (int16_t)(((int32_t)v * (int32_t)i) / FADE_IN_SAMPLES);
+                    }
                     stereo[2 * i]     = v;
                     stereo[2 * i + 1] = v;
                     sum_abs += (v < 0) ? -v : v;
@@ -238,28 +317,61 @@ static void audio_play_task(void *arg)
         }
 
         if (avail > 0) {
-            idle_ticks = 0;
-            if (!pa_on) {
-                gpio_set_level(BOARD_AUDIO_PA_GPIO, 1);
-                pa_on = true;
-                vTaskDelay(pdMS_TO_TICKS(6));
-            }
+            need_fade_in = false;
+            silent_frames = 0;
             s_playing = true;
-            size_t written = 0;
-            i2s_channel_write(s_tx_chan, stereo, avail * 4, &written, pdMS_TO_TICKS(100));
-        } else {
-            s_out_level = 0;
-            if (pa_on) {
-                idle_ticks++;
-                if (idle_ticks >= 25) { /* ~250ms silence -> mute PA to avoid hiss */
-                    gpio_set_level(BOARD_AUDIO_PA_GPIO, 0);
-                    pa_on = false;
-                    s_playing = false;
+            last_sample = stereo[2 * (avail - 1)];
+
+            /* Smooth 2 ms ramp to zero if frame ended short (prevents inter-chunk click) */
+            if (avail < PLAY_CHUNK_SAMPLES) {
+                size_t rem = PLAY_CHUNK_SAMPLES - avail;
+                size_t ramp = (rem < FADE_OUT_SAMPLES) ? rem : FADE_OUT_SAMPLES;
+                for (size_t i = 0; i < ramp; i++) {
+                    int16_t v = (int16_t)(((int32_t)last_sample * (int32_t)(ramp - 1 - i)) / (int32_t)ramp);
+                    stereo[2 * (avail + i)]     = v;
+                    stereo[2 * (avail + i) + 1] = v;
                 }
+                if (avail + ramp < PLAY_CHUNK_SAMPLES) {
+                    memset(&stereo[2 * (avail + ramp)], 0,
+                           (PLAY_CHUNK_SAMPLES - avail - ramp) * 2 * sizeof(int16_t));
+                }
+                last_sample = 0;
+                need_fade_in = true;
+            }
+
+            size_t written = 0;
+            i2s_channel_write(s_tx_chan, stereo, PLAY_CHUNK_SAMPLES * 4, &written, pdMS_TO_TICKS(100));
+        } else {
+            /* Keep I2S DMA continuously fed with silence during brief Wi-Fi chunk gaps */
+            s_out_level = 0;
+            silent_frames++;
+            if (last_sample != 0) {
+                for (size_t i = 0; i < FADE_OUT_SAMPLES; i++) {
+                    int16_t v = (int16_t)(((int32_t)last_sample * (int32_t)(FADE_OUT_SAMPLES - 1 - i)) / FADE_OUT_SAMPLES);
+                    stereo[2 * i]     = v;
+                    stereo[2 * i + 1] = v;
+                }
+                memset(&stereo[2 * FADE_OUT_SAMPLES], 0,
+                       (PLAY_CHUNK_SAMPLES - FADE_OUT_SAMPLES) * 2 * sizeof(int16_t));
+                last_sample = 0;
             } else {
+                memset(stereo, 0, PLAY_CHUNK_SAMPLES * 2 * sizeof(int16_t));
+            }
+            need_fade_in = true;
+
+            size_t written = 0;
+            i2s_channel_write(s_tx_chan, stereo, PLAY_CHUNK_SAMPLES * 4, &written, pdMS_TO_TICKS(100));
+
+            /* Release half-duplex mic gate quickly (~240ms) while keeping PA warm for 1500ms */
+            if (silent_frames >= 12) {
                 s_playing = false;
             }
-            vTaskDelay(pdMS_TO_TICKS(10));
+            if (silent_frames >= 75) { /* 75 * 20ms = 1500ms -> mute PA cleanly */
+                gpio_set_level(BOARD_AUDIO_PA_GPIO, 0);
+                pa_on = false;
+                stream_active = false;
+                s_playing = false;
+            }
         }
     }
 }
@@ -331,9 +443,12 @@ esp_err_t audio_es8311_init(i2c_master_bus_handle_t i2c_bus)
     esp_err_t err = i2c_master_bus_add_device(i2c_bus, &dev_cfg, &s_es_dev);
     if (err != ESP_OK) return err;
 
-    /* Full-duplex I2S0: TX (speaker) + RX (onboard MIC1 on GPIO48) */
+    /* Full-duplex I2S0: TX (speaker) + RX (onboard MIC1 on GPIO48)
+     * 8 x 480 frames = 160 ms hardware DMA cushion @ 24 kHz */
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-    chan_cfg.auto_clear = true;
+    chan_cfg.dma_desc_num  = 8;
+    chan_cfg.dma_frame_num = PLAY_CHUNK_SAMPLES;
+    chan_cfg.auto_clear    = true;
     err = i2s_new_channel(&chan_cfg, &s_tx_chan, &s_rx_chan);
     if (err != ESP_OK) return err;
 
@@ -377,8 +492,9 @@ esp_err_t audio_es8311_init(i2c_master_bus_handle_t i2c_bus)
     if (!s_ring || !s_ring_mux) return ESP_ERR_NO_MEM;
 
     s_ready = true;
-    xTaskCreatePinnedToCore(audio_play_task, "sophia_audio", 6144, NULL, 5, NULL, 1);
-    ESP_LOGI(TAG, "ES8311 full-duplex ready (PA GPIO %d, MIC DIN GPIO %d, mic=%s)",
+    /* Pin to Core 0 at priority 6 so LVGL on Core 1 never preempts I2S DMA writes */
+    xTaskCreatePinnedToCore(audio_play_task, "sophia_audio", 6144, NULL, 6, NULL, 0);
+    ESP_LOGI(TAG, "ES8311 full-duplex ready (PA GPIO %d, MIC DIN GPIO %d, mic=%s, DMA 8x480)",
              BOARD_AUDIO_PA_GPIO, BOARD_I2S_DIN_GPIO, s_mic_ok ? "OK" : "OFF");
     return ESP_OK;
 }
