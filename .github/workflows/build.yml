@@ -69,13 +69,14 @@ jobs:
           idf.py set-target esp32p4
           idf.py build
 
-      - name: Create single merged binary (flash at 0x0)
+      - name: Create merged USB binary (0x0) and Wi-Fi OTA binary
         shell: bash
         run: |
           source /opt/esp/idf/export.sh
           cd build
           esptool.py --chip esp32p4 merge_bin -o ../sophia-p4-v3-merged.bin @flash_args
-          ls -lh ../sophia-p4-v3-merged.bin
+          cp sophia_p4_v3.bin ../sophia-p4-v3-ota.bin
+          ls -lh ../sophia-p4-v3-merged.bin ../sophia-p4-v3-ota.bin
 
       - name: Upload ready-to-flash firmware artifact
         uses: actions/upload-artifact@v4
@@ -83,6 +84,7 @@ jobs:
           name: sophia-p4-v3-firmware-bin
           path: |
             sophia-p4-v3-merged.bin
+            sophia-p4-v3-ota.bin
             build/bootloader/bootloader.bin
             build/partition_table/partition-table.bin
             build/sophia_p4_v3.bin
