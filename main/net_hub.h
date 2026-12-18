@@ -30,7 +30,7 @@ typedef struct {
     char user_mood[48];
     char weather_line[64];
     char status_note[96];
-    char last_thought[384];
+    char last_thought[768];
     char thought_mood[24];
     char thought_time[12];
     int64_t thought_ms;

@@ -189,6 +189,7 @@ typedef struct {
     lv_obj_t *lbl_routine;
     lv_obj_t *thought_strip;
     lv_obj_t *lbl_note;
+    lv_obj_t *lbl_thought_main;
     lv_obj_t *thought_overlay;
     lv_obj_t *lbl_thought_meta;
     lv_obj_t *lbl_thought_full;
@@ -287,6 +288,7 @@ static void apply_ui_theme(int idx)
     if (s_ui.lbl_weather) lv_obj_set_style_text_color(s_ui.lbl_weather, c_txt, 0);
     if (s_ui.lbl_clock)   lv_obj_set_style_text_color(s_ui.lbl_clock, c_txt, 0);
     if (s_ui.lbl_vitals)  lv_obj_set_style_text_color(s_ui.lbl_vitals, c_txt, 0);
+    if (s_ui.lbl_thought_main) lv_obj_set_style_text_color(s_ui.lbl_thought_main, c_txt, 0);
     if (s_ui.val_energy)  lv_obj_set_style_text_color(s_ui.val_energy, c_txt, 0);
     if (s_ui.val_oxy)     lv_obj_set_style_text_color(s_ui.val_oxy, c_txt, 0);
     if (s_ui.val_stress)  lv_obj_set_style_text_color(s_ui.val_stress, c_txt, 0);
@@ -343,25 +345,25 @@ static lv_obj_t *make_card(lv_obj_t *parent, int x, int y, int w, int h)
     return c;
 }
 
-static void make_metric_row(lv_obj_t *parent, int y, const char *name,
-                            lv_obj_t **out_lbl, lv_obj_t **out_bar, lv_obj_t **out_val)
+static void make_metric_cell(lv_obj_t *parent, int x, int y, const char *name,
+                             lv_obj_t **out_lbl, lv_obj_t **out_bar, lv_obj_t **out_val)
 {
     lv_obj_t *lbl = lv_label_create(parent);
     lv_label_set_text(lbl, name);
-    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_16, 0);
-    lv_obj_set_pos(lbl, 0, y);
+    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_14, 0);
+    lv_obj_set_pos(lbl, x, y);
 
     lv_obj_t *bar = lv_bar_create(parent);
-    lv_obj_set_pos(bar, 112, y + 4);
-    lv_obj_set_size(bar, 326, 14);
+    lv_obj_set_pos(bar, x + 76, y + 3);
+    lv_obj_set_size(bar, 142, 11);
     lv_bar_set_range(bar, 0, 100);
-    lv_obj_set_style_radius(bar, 7, LV_PART_MAIN);
-    lv_obj_set_style_radius(bar, 7, LV_PART_INDICATOR);
+    lv_obj_set_style_radius(bar, 5, LV_PART_MAIN);
+    lv_obj_set_style_radius(bar, 5, LV_PART_INDICATOR);
 
     lv_obj_t *val = lv_label_create(parent);
     lv_label_set_text(val, "--%");
-    lv_obj_set_style_text_font(val, &lv_font_montserrat_16, 0);
-    lv_obj_set_pos(val, 452, y);
+    lv_obj_set_style_text_font(val, &lv_font_montserrat_14, 0);
+    lv_obj_set_pos(val, x + 224, y);
 
     if (out_lbl) *out_lbl = lbl;
     *out_bar = bar;
@@ -696,24 +698,26 @@ static void ui_anim_cb(lv_timer_t *t)
     if (st.thought_ms > 0 && st.thought_ms != s_ui.last_thought_ms_shown) {
         s_ui.last_thought_ms_shown = st.thought_ms;
         s_ui.thought_highlight_until_ms = now_ms + 12000;
-        if (s_ui.lbl_thought_full && st.last_thought[0]) {
-            char meta[64];
+        if (st.last_thought[0]) {
+            char meta[72];
             snprintf(meta, sizeof(meta), "SOPHIA'S MIND  |  %s  |  %s",
                      st.thought_mood[0] ? st.thought_mood : st.emotion,
                      st.thought_time[0] ? st.thought_time : "live");
-            lv_label_set_text(s_ui.lbl_thought_meta, meta);
-            lv_label_set_text(s_ui.lbl_thought_full, st.last_thought);
+            if (s_ui.lbl_watch_h) lv_label_set_text(s_ui.lbl_watch_h, meta);
+            if (s_ui.lbl_thought_main) lv_label_set_text(s_ui.lbl_thought_main, st.last_thought);
+            if (s_ui.lbl_thought_meta) lv_label_set_text(s_ui.lbl_thought_meta, meta);
+            if (s_ui.lbl_thought_full) lv_label_set_text(s_ui.lbl_thought_full, st.last_thought);
         }
     }
     const char *note_txt = (ota_msg && ota_msg[0]) ? ota_msg :
                            ((cam_msg && cam_msg[0]) ? cam_msg :
-                           (st.last_thought[0] ? st.last_thought : st.status_note));
+                           (st.status_note[0] ? st.status_note : "Tap Sophia to pet"));
     lv_label_set_text(s_ui.lbl_note, note_txt);
     if (s_ui.thought_strip) {
         bool fresh_t = (now_ms < s_ui.thought_highlight_until_ms);
         lv_obj_set_style_border_color(s_ui.thought_strip,
                                       fresh_t ? COL_MAGENTA : lv_color_hex(th->card_edge), 0);
-        lv_obj_set_style_border_width(s_ui.thought_strip, fresh_t ? 2 : 1, 0);
+        lv_obj_set_style_border_width(s_ui.thought_strip, fresh_t ? 2 : 2, 0);
     }
 
     lv_bar_set_value(s_ui.bar_energy, st.energy, LV_ANIM_ON);
@@ -750,22 +754,22 @@ void ui_sophia_init(lv_display_t *disp)
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
     lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* Top Header Bar (992 x 62) */
-    lv_obj_t *hdr = make_card(scr, 16, 12, 992, 62);
+    /* Slim Top Header Bar (992 x 50) */
+    lv_obj_t *hdr = make_card(scr, 16, 8, 992, 50);
     s_ui.cards[0] = hdr;
     lv_obj_set_style_pad_all(hdr, 0, 0);
 
     s_ui.lbl_title = lv_label_create(hdr);
     lv_label_set_text(s_ui.lbl_title, "SOPHIA // P4-V3");
-    lv_obj_set_style_text_font(s_ui.lbl_title, &lv_font_montserrat_24, 0);
-    lv_obj_set_pos(s_ui.lbl_title, 18, 16);
+    lv_obj_set_style_text_font(s_ui.lbl_title, &lv_font_montserrat_20, 0);
+    lv_obj_set_pos(s_ui.lbl_title, 16, 13);
 
     s_ui.pill_status = lv_obj_create(hdr);
-    lv_obj_set_pos(s_ui.pill_status, 248, 13);
-    lv_obj_set_size(s_ui.pill_status, 112, 34);
+    lv_obj_set_pos(s_ui.pill_status, 222, 9);
+    lv_obj_set_size(s_ui.pill_status, 104, 30);
     lv_obj_set_style_border_color(s_ui.pill_status, COL_AMBER, 0);
     lv_obj_set_style_border_width(s_ui.pill_status, 2, 0);
-    lv_obj_set_style_radius(s_ui.pill_status, 17, 0);
+    lv_obj_set_style_radius(s_ui.pill_status, 15, 0);
     lv_obj_clear_flag(s_ui.pill_status, LV_OBJ_FLAG_SCROLLABLE);
 
     s_ui.lbl_status = lv_label_create(s_ui.pill_status);
@@ -775,21 +779,21 @@ void ui_sophia_init(lv_display_t *disp)
 
     s_ui.lbl_weather = lv_label_create(hdr);
     lv_label_set_text(s_ui.lbl_weather, "-- C | Zaporizhzhia");
-    lv_obj_set_style_text_font(s_ui.lbl_weather, &lv_font_montserrat_20, 0);
-    lv_obj_set_pos(s_ui.lbl_weather, 376, 18);
+    lv_obj_set_style_text_font(s_ui.lbl_weather, &lv_font_montserrat_16, 0);
+    lv_obj_set_pos(s_ui.lbl_weather, 340, 15);
 
     s_ui.lbl_hw_badges = lv_label_create(hdr);
     lv_label_set_text(s_ui.lbl_hw_badges, "SD:-- WS:-- WW:-- CAM:--");
     lv_obj_set_style_text_font(s_ui.lbl_hw_badges, &lv_font_montserrat_14, 0);
-    lv_obj_set_pos(s_ui.lbl_hw_badges, 594, 22);
+    lv_obj_set_pos(s_ui.lbl_hw_badges, 578, 16);
 
     s_ui.lbl_clock = lv_label_create(hdr);
     lv_label_set_text(s_ui.lbl_clock, "--:--");
     lv_obj_set_style_text_font(s_ui.lbl_clock, &lv_font_montserrat_36, 0);
-    lv_obj_set_pos(s_ui.lbl_clock, 868, 10);
+    lv_obj_set_pos(s_ui.lbl_clock, 868, 5);
 
-    /* Left Panel: Real Sophia 25fps Animation & Live Camera Stage (420 x 500) */
-    lv_obj_t *left = make_card(scr, 16, 86, 420, 500);
+    /* Left Panel: Real Sophia 25fps Animation & Live Camera Stage (396 x 520) — video 352x352 UNTOUCHED! */
+    lv_obj_t *left = make_card(scr, 16, 68, 396, 520);
     s_ui.cards[1] = left;
     lv_obj_set_style_pad_all(left, 12, 0);
     lv_obj_add_event_cb(left, face_tap_cb, LV_EVENT_CLICKED, NULL);
@@ -798,7 +802,7 @@ void ui_sophia_init(lv_display_t *disp)
      * radius=0 & clip_corner=false so LVGL does a zero-mask raw RGB565 blit at full 25 fps!) */
     s_ui.portrait_frame = lv_obj_create(left);
     lv_obj_set_size(s_ui.portrait_frame, 360, 360);
-    lv_obj_set_pos(s_ui.portrait_frame, 16, 2);
+    lv_obj_set_pos(s_ui.portrait_frame, 6, 2);
     lv_obj_set_style_radius(s_ui.portrait_frame, 0, 0);
     lv_obj_set_style_clip_corner(s_ui.portrait_frame, false, 0);
     lv_obj_set_style_border_width(s_ui.portrait_frame, 4, 0);
@@ -821,7 +825,7 @@ void ui_sophia_init(lv_display_t *disp)
     for (int i = 0; i < NUM_EQ_BARS; i++) {
         lv_obj_t *b = lv_obj_create(left);
         lv_obj_set_size(b, 10, 8);
-        lv_obj_set_pos(b, 86 + i * 18, 382);
+        lv_obj_set_pos(b, 76 + i * 18, 382);
         lv_obj_set_style_radius(b, 5, 0);
         lv_obj_set_style_bg_color(b, COL_CYAN, 0);
         lv_obj_set_style_border_width(b, 0, 0);
@@ -831,73 +835,80 @@ void ui_sophia_init(lv_display_t *disp)
 
     s_ui.lbl_routine = lv_label_create(left);
     lv_label_set_text(s_ui.lbl_routine, "standby | CYBER");
-    lv_obj_set_style_text_font(s_ui.lbl_routine, &lv_font_montserrat_20, 0);
-    lv_obj_set_pos(s_ui.lbl_routine, 16, 404);
+    lv_obj_set_style_text_font(s_ui.lbl_routine, &lv_font_montserrat_16, 0);
+    lv_obj_set_pos(s_ui.lbl_routine, 8, 406);
 
-    s_ui.thought_strip = lv_obj_create(left);
-    lv_obj_set_size(s_ui.thought_strip, 392, 40);
-    lv_obj_set_pos(s_ui.thought_strip, 2, 434);
-    lv_obj_set_style_radius(s_ui.thought_strip, 10, 0);
-    lv_obj_set_style_bg_color(s_ui.thought_strip, lv_color_hex(0x0D1526), 0);
-    lv_obj_set_style_bg_opa(s_ui.thought_strip, LV_OPA_80, 0);
-    lv_obj_set_style_border_color(s_ui.thought_strip, lv_color_hex(0x284068), 0);
-    lv_obj_set_style_border_width(s_ui.thought_strip, 1, 0);
-    lv_obj_set_style_pad_hor(s_ui.thought_strip, 10, 0);
-    lv_obj_set_style_pad_ver(s_ui.thought_strip, 6, 0);
-    lv_obj_clear_flag(s_ui.thought_strip, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_clear_flag(s_ui.thought_strip, LV_OBJ_FLAG_EVENT_BUBBLE);
-    lv_obj_add_flag(s_ui.thought_strip, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(s_ui.thought_strip, thought_open_cb, LV_EVENT_CLICKED, NULL);
+    s_ui.lbl_presence = lv_label_create(left);
+    lv_label_set_text(s_ui.lbl_presence, "Sasha: home | Emotion: neutral");
+    lv_obj_set_style_text_font(s_ui.lbl_presence, &lv_font_montserrat_14, 0);
+    lv_obj_set_pos(s_ui.lbl_presence, 8, 434);
 
-    s_ui.lbl_note = lv_label_create(s_ui.thought_strip);
-    lv_label_set_text(s_ui.lbl_note, "Tap Sophia to pet | Tap here for mind");
+    s_ui.lbl_note = lv_label_create(left);
+    lv_label_set_text(s_ui.lbl_note, "Tap Sophia to pet");
     lv_obj_set_style_text_font(s_ui.lbl_note, &sophia_font_ru16, 0);
-    lv_obj_set_width(s_ui.lbl_note, 370);
-    lv_label_set_long_mode(s_ui.lbl_note, LV_LABEL_LONG_SCROLL_CIRCULAR);
-    lv_obj_align(s_ui.lbl_note, LV_ALIGN_LEFT_MID, 0, 0);
-    lv_obj_clear_flag(s_ui.lbl_note, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_width(s_ui.lbl_note, 356);
+    lv_label_set_long_mode(s_ui.lbl_note, LV_LABEL_LONG_WRAP);
+    lv_obj_set_pos(s_ui.lbl_note, 8, 456);
 
-    /* Right Top Card: Living Core (556 x 220) */
-    lv_obj_t *core = make_card(scr, 452, 86, 556, 220);
+    /* Right Top Card: Compact Living Core 2x2 + Watch Vitals (582 x 136) */
+    lv_obj_t *core = make_card(scr, 426, 68, 582, 136);
     s_ui.cards[2] = core;
+    lv_obj_set_style_pad_all(core, 10, 0);
 
     s_ui.lbl_core_h = lv_label_create(core);
     lv_label_set_text(s_ui.lbl_core_h, "LIVING CORE");
-    lv_obj_set_style_text_font(s_ui.lbl_core_h, &lv_font_montserrat_20, 0);
-    lv_obj_set_pos(s_ui.lbl_core_h, 0, 0);
+    lv_obj_set_style_text_font(s_ui.lbl_core_h, &lv_font_montserrat_14, 0);
+    lv_obj_set_pos(s_ui.lbl_core_h, 2, 0);
 
-    make_metric_row(core, 40,  "Energy",   &s_ui.metric_names[0], &s_ui.bar_energy, &s_ui.val_energy);
-    make_metric_row(core, 78,  "Oxytocin", &s_ui.metric_names[1], &s_ui.bar_oxy,    &s_ui.val_oxy);
-    make_metric_row(core, 116, "Stress",   &s_ui.metric_names[2], &s_ui.bar_stress, &s_ui.val_stress);
-    make_metric_row(core, 154, "Boredom",  &s_ui.metric_names[3], &s_ui.bar_bored,  &s_ui.val_bored);
+    make_metric_cell(core,   2, 24, "Energy",   &s_ui.metric_names[0], &s_ui.bar_energy, &s_ui.val_energy);
+    make_metric_cell(core, 286, 24, "Oxytocin", &s_ui.metric_names[1], &s_ui.bar_oxy,    &s_ui.val_oxy);
+    make_metric_cell(core,   2, 54, "Stress",   &s_ui.metric_names[2], &s_ui.bar_stress, &s_ui.val_stress);
+    make_metric_cell(core, 286, 54, "Boredom",  &s_ui.metric_names[3], &s_ui.bar_bored,  &s_ui.val_bored);
 
-    /* Right Middle Card: Watch & Presence (556 x 124) */
-    lv_obj_t *watch = make_card(scr, 452, 320, 556, 124);
-    s_ui.cards[3] = watch;
+    s_ui.lbl_vitals = lv_label_create(core);
+    lv_label_set_text(s_ui.lbl_vitals, "Redmi Watch: waiting for vitals...");
+    lv_obj_set_style_text_font(s_ui.lbl_vitals, &lv_font_montserrat_14, 0);
+    lv_obj_set_pos(s_ui.lbl_vitals, 2, 88);
 
-    s_ui.lbl_watch_h = lv_label_create(watch);
-    lv_label_set_text(s_ui.lbl_watch_h, "WATCH & PRESENCE");
+    /* Right Middle Card: Dedicated Spacious SOPHIA'S MIND Thought Panel (582 x 290, wrapped, NO marquee!) */
+    lv_obj_t *mind_card = make_card(scr, 426, 214, 582, 290);
+    s_ui.cards[3] = mind_card;
+    s_ui.thought_strip = mind_card;
+    lv_obj_set_style_pad_all(mind_card, 12, 0);
+    lv_obj_add_flag(mind_card, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(mind_card, thought_open_cb, LV_EVENT_CLICKED, NULL);
+
+    s_ui.lbl_watch_h = lv_label_create(mind_card);
+    lv_label_set_text(s_ui.lbl_watch_h, "SOPHIA'S MIND");
     lv_obj_set_style_text_font(s_ui.lbl_watch_h, &lv_font_montserrat_16, 0);
-    lv_obj_set_pos(s_ui.lbl_watch_h, 0, 0);
+    lv_obj_set_pos(s_ui.lbl_watch_h, 2, 0);
 
-    s_ui.lbl_vitals = lv_label_create(watch);
-    lv_label_set_text(s_ui.lbl_vitals, "Redmi Watch: waiting...");
-    lv_obj_set_style_text_font(s_ui.lbl_vitals, &lv_font_montserrat_16, 0);
-    lv_obj_set_pos(s_ui.lbl_vitals, 0, 34);
+    lv_obj_t *mind_scroll = lv_obj_create(mind_card);
+    lv_obj_set_pos(mind_scroll, 0, 26);
+    lv_obj_set_size(mind_scroll, 554, 236);
+    lv_obj_set_style_bg_opa(mind_scroll, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(mind_scroll, 0, 0);
+    lv_obj_set_style_pad_all(mind_scroll, 2, 0);
+    lv_obj_set_scroll_dir(mind_scroll, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(mind_scroll, LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_add_flag(mind_scroll, LV_OBJ_FLAG_EVENT_BUBBLE);
 
-    s_ui.lbl_presence = lv_label_create(watch);
-    lv_label_set_text(s_ui.lbl_presence, "Sasha: home   |   Emotion: neutral");
-    lv_obj_set_style_text_font(s_ui.lbl_presence, &lv_font_montserrat_16, 0);
-    lv_obj_set_pos(s_ui.lbl_presence, 0, 68);
+    s_ui.lbl_thought_main = lv_label_create(mind_scroll);
+    lv_label_set_text(s_ui.lbl_thought_main, "Ожидаю поток мыслей Софии...");
+    lv_obj_set_style_text_font(s_ui.lbl_thought_main, &sophia_font_ru16, 0);
+    lv_obj_set_width(s_ui.lbl_thought_main, 542);
+    lv_label_set_long_mode(s_ui.lbl_thought_main, LV_LABEL_LONG_WRAP);
+    lv_obj_set_pos(s_ui.lbl_thought_main, 0, 0);
 
-    /* Right Bottom Card: 5 Touch Action Buttons (556 x 128, inner 528) */
-    lv_obj_t *acts = make_card(scr, 452, 458, 556, 128);
+    /* Right Bottom Card: Compact 5 Touch Action Buttons (582 x 74) */
+    lv_obj_t *acts = make_card(scr, 426, 514, 582, 74);
     s_ui.cards[4] = acts;
-    s_ui.btn_talk   = make_action_btn(acts,   0, 14, 114, 72, "TALK",   "TALK",   &s_ui.lbl_talk);
-    s_ui.btn_theme  = make_action_btn(acts, 122, 14,  92, 72, "THEME",  "THEME",  &s_ui.btn_lbls[1]);
-    s_ui.btn_coffee = make_action_btn(acts, 222, 14, 100, 72, "COFFEE", "coffee", &s_ui.btn_lbls[2]);
-    s_ui.btn_soothe = make_action_btn(acts, 330, 14, 100, 72, "SOOTHE", "soothe", &s_ui.btn_lbls[3]);
-    s_ui.btn_cam    = make_action_btn(acts, 438, 14,  82, 72, "CAM",    "CAM",    &s_ui.btn_lbls[4]);
+    lv_obj_set_style_pad_all(acts, 10, 0);
+    s_ui.btn_talk   = make_action_btn(acts,   0, 0, 114, 50, "TALK",   "TALK",   &s_ui.lbl_talk);
+    s_ui.btn_theme  = make_action_btn(acts, 122, 0, 100, 50, "THEME",  "THEME",  &s_ui.btn_lbls[1]);
+    s_ui.btn_coffee = make_action_btn(acts, 230, 0, 108, 50, "COFFEE", "coffee", &s_ui.btn_lbls[2]);
+    s_ui.btn_soothe = make_action_btn(acts, 346, 0, 108, 50, "SOOTHE", "soothe", &s_ui.btn_lbls[3]);
+    s_ui.btn_cam    = make_action_btn(acts, 462, 0,  94, 50, "CAM",    "CAM",    &s_ui.btn_lbls[4]);
     s_ui.btn_lbls[0] = s_ui.lbl_talk;
 
     /* Load saved UI theme from NVS and apply immediately */
@@ -913,7 +924,7 @@ void ui_sophia_init(lv_display_t *disp)
     lv_obj_add_event_cb(s_ui.thought_overlay, thought_close_cb, LV_EVENT_CLICKED, NULL);
 
     lv_obj_t *tcard = lv_obj_create(s_ui.thought_overlay);
-    lv_obj_set_size(tcard, 740, 280);
+    lv_obj_set_size(tcard, 780, 360);
     lv_obj_center(tcard);
     lv_obj_set_style_bg_color(tcard, lv_color_hex(0x11182C), 0);
     lv_obj_set_style_bg_opa(tcard, LV_OPA_COVER, 0);
