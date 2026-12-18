@@ -1,8 +1,6 @@
 name: Build Sophia P4 V3 Firmware
 
 on:
-  push:
-    branches: [ main, master ]
   workflow_dispatch:
     inputs:
       wifi_ssid:
