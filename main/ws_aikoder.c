@@ -2,6 +2,8 @@
 #include "net_hub.h"
 #include "sd_storage.h"
 #include "audio_es8311.h"
+#include "anim_player.h"
+#include "ota_updater.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -55,7 +57,10 @@ static void send_hello_packet(void)
     cJSON *root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "type", "hello");
     cJSON_AddStringToObject(root, "device", "Sophia-P4-V3");
+    cJSON_AddStringToObject(root, "fw", "r21");
+    cJSON_AddBoolToObject(root, "ota", true);
     cJSON_AddBoolToObject(root, "sd_ok", sd_storage_is_mounted());
+    cJSON_AddNumberToObject(root, "clips", anim_player_clip_count());
 
     cJSON *arr = cJSON_AddArrayToObject(root, "skins");
     int cnt = sd_storage_skin_count();
@@ -135,6 +140,12 @@ static void handle_text_frame(const char *txt, size_t len)
         }
     } else if (strcmp(type, "clear_audio") == 0) {
         audio_es8311_clear_playback();
+    } else if (strcmp(type, "ota") == 0) {
+        const cJSON *u = cJSON_GetObjectItemCaseSensitive(root, "url");
+        const char *url = (cJSON_IsString(u) && u->valuestring) ? u->valuestring : NULL;
+        ota_updater_start(url);
+    } else if (strcmp(type, "next_clip") == 0) {
+        anim_player_next_clip();
     }
 
     cJSON_Delete(root);

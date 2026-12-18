@@ -5,6 +5,7 @@
 #include "camera_ov02c10.h"
 #include "net_hub.h"
 #include "ws_aikoder.h"
+#include "ota_updater.h"
 #include "ui_sophia.h"
 
 #include "esp_log.h"
@@ -22,7 +23,7 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(ret);
 
-    ESP_LOGI(TAG, "Starting Sophia P4-V3 (AiKoder + 25fps HW-JPEG Anim + OV02C10 Cam + microSD)");
+    ESP_LOGI(TAG, "Starting Sophia P4-V3 r21 (Wi-Fi OTA + Rotating 25fps Anim + OV02C10 Cam + microSD)");
 
     /* 1. Mount microSD first so /sdcard/config.json overrides Wi-Fi, Hub, volume & skins */
     sd_storage_init();
@@ -37,7 +38,7 @@ void app_main(void)
     audio_es8311_init(i2c);
     camera_ov02c10_init(i2c);
 
-    /* 4. Start HW-JPEG 25fps MJPEG animation player from /sdcard/anim/ */
+    /* 4. Start HW-JPEG 25fps MJPEG animation player with rotation from /sdcard/anim/ */
     anim_player_start();
 
     /* 5. Build LVGL UI */
@@ -52,8 +53,12 @@ void app_main(void)
     ESP_ERROR_CHECK(net_hub_start());
     ESP_ERROR_CHECK(ws_aikoder_start());
 
-    ESP_LOGI(TAG, "Sophia P4-V3 ready (SD=%s, skins=%d, cam=%s)",
+    /* 7. Confirm OTA slot valid now that display, audio, SD & network all initialized cleanly */
+    ota_updater_confirm_boot();
+
+    ESP_LOGI(TAG, "Sophia P4-V3 r21 ready (SD=%s, clips=%d, skins=%d, cam=%s)",
              sd_storage_is_mounted() ? "OK" : "NONE",
+             anim_player_clip_count(),
              sd_storage_skin_count(),
              camera_ov02c10_is_ready() ? "OV02C10" : "NONE");
 }

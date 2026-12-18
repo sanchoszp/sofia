@@ -8,11 +8,13 @@ idf_component_register(
         "camera_ov02c10.c"
         "net_hub.c"
         "ws_aikoder.c"
+        "ota_updater.c"
         "ui_sophia.c"
         "sophia_portraits.c"
     INCLUDE_DIRS "."
     REQUIRES
         nvs_flash
+        app_update
         esp_wifi
         esp_event
         esp_netif
