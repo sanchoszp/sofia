@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "esp_err.h"
+#include "lvgl.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -33,6 +34,8 @@ typedef struct {
     char thought_mood[24];
     char thought_time[12];
     int64_t thought_ms;
+    int64_t live_look_until_ms;
+    uint32_t live_look_seq;
 
     int heart_rate;
     int spo2;
@@ -71,6 +74,9 @@ void net_hub_set_pc_music(bool playing);
 void net_hub_trigger_tg_flash(void);
 void net_hub_set_dj_frame(uint8_t beat, uint8_t energy, const uint8_t bands[12]);
 void net_hub_set_thought(const char *thought, const char *mood, const char *time_str);
+void net_hub_trigger_live_look(void);
+void net_hub_dismiss_live_look(void);
+const lv_image_dsc_t *net_hub_get_live_look_dsc(uint32_t *out_seq);
 
 #ifdef __cplusplus
 }

@@ -9,6 +9,7 @@
 #include <time.h>
 
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_netif.h"
@@ -30,6 +31,10 @@ static SemaphoreHandle_t s_state_mux = NULL;
 static sophia_state_t s_state;
 static QueueHandle_t s_action_q = NULL;
 static bool s_prev_alert = false;
+static volatile bool s_live_look_pending = false;
+static uint8_t *s_live_look_buf = NULL;
+static lv_image_dsc_t s_live_look_dsc;
+static bool s_live_look_ready = false;
 static char *s_resp_buf = NULL;
 static int s_skin_idx = 0;
 static volatile bool s_voice_listening = false;
@@ -333,6 +338,92 @@ static void post_hub_cmd(const hub_cmd_t *cmd)
     ESP_LOGI(TAG, "POST %s -> err=%d code=%d", url, (int)err, code);
 }
 
+
+static void fetch_live_look_once(void)
+{
+    const sophia_runtime_cfg_t *rcfg = sd_storage_get_cfg();
+    if (!rcfg || !s_state.wifi_connected) return;
+
+    if (!s_live_look_buf) {
+        s_live_look_buf = (uint8_t *)heap_caps_malloc(SD_PORTRAIT_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_live_look_buf) {
+            ESP_LOGW(TAG, "PSRAM alloc failed for live_look (%u B)", (unsigned)SD_PORTRAIT_SIZE);
+            return;
+        }
+    }
+
+    char url[160];
+    snprintf(url, sizeof(url), "http://%s:%d/api/p4/live_look.rgb565", rcfg->hub_host, rcfg->hub_port);
+    esp_http_client_config_t cfg = {
+        .url = url,
+        .method = HTTP_METHOD_GET,
+        .timeout_ms = 8000,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) return;
+
+    esp_err_t err = esp_http_client_open(client, 0);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "live_look open failed: %s", esp_err_to_name(err));
+        esp_http_client_cleanup(client);
+        return;
+    }
+
+    int content_len = esp_http_client_fetch_headers(client);
+    int status = esp_http_client_get_status_code(client);
+    size_t total = 0;
+    if (status == 200) {
+        while (total < SD_PORTRAIT_SIZE) {
+            int rd = esp_http_client_read(client, (char *)(s_live_look_buf + total), (int)(SD_PORTRAIT_SIZE - total));
+            if (rd <= 0) break;
+            total += (size_t)rd;
+        }
+    }
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+
+    if (status == 200 && total == SD_PORTRAIT_SIZE) {
+        xSemaphoreTake(s_state_mux, portMAX_DELAY);
+        memset(&s_live_look_dsc, 0, sizeof(s_live_look_dsc));
+        s_live_look_dsc.header.magic  = LV_IMAGE_HEADER_MAGIC;
+        s_live_look_dsc.header.cf     = LV_COLOR_FORMAT_RGB565;
+        s_live_look_dsc.header.w      = SD_PORTRAIT_W;
+        s_live_look_dsc.header.h      = SD_PORTRAIT_H;
+        s_live_look_dsc.header.stride = SD_PORTRAIT_W * 2;
+        s_live_look_dsc.data_size     = SD_PORTRAIT_SIZE;
+        s_live_look_dsc.data          = s_live_look_buf;
+        s_live_look_ready             = true;
+        s_state.live_look_seq++;
+        s_state.live_look_until_ms    = (esp_timer_get_time() / 1000) + 45000;
+        xSemaphoreGive(s_state_mux);
+        ESP_LOGI(TAG, "Live Look downloaded (%u bytes, content_len=%d)", (unsigned)total, content_len);
+    } else {
+        ESP_LOGW(TAG, "Live Look failed: status=%d got=%u/%u", status, (unsigned)total, (unsigned)SD_PORTRAIT_SIZE);
+    }
+}
+
+void net_hub_trigger_live_look(void)
+{
+    s_live_look_pending = true;
+}
+
+void net_hub_dismiss_live_look(void)
+{
+    if (!s_state_mux) return;
+    xSemaphoreTake(s_state_mux, portMAX_DELAY);
+    s_state.live_look_until_ms = 0;
+    xSemaphoreGive(s_state_mux);
+}
+
+const lv_image_dsc_t *net_hub_get_live_look_dsc(uint32_t *out_seq)
+{
+    if (!s_live_look_ready || !s_state_mux) return NULL;
+    xSemaphoreTake(s_state_mux, portMAX_DELAY);
+    if (out_seq) *out_seq = s_state.live_look_seq;
+    xSemaphoreGive(s_state_mux);
+    return &s_live_look_dsc;
+}
+
 static void hub_worker_task(void *arg)
 {
     (void)arg;
@@ -349,6 +440,11 @@ static void hub_worker_task(void *arg)
                 last_poll = esp_timer_get_time() / 1000;
             }
             continue;
+        }
+
+        if (s_live_look_pending && s_state.wifi_connected && !s_voice_active) {
+            s_live_look_pending = false;
+            fetch_live_look_once();
         }
 
         int64_t now_ms = esp_timer_get_time() / 1000;

@@ -179,6 +179,7 @@ typedef struct {
     char cur_skin_name[32];
     uint32_t last_anim_seq;
     uint32_t last_cam_seq;
+    uint32_t last_look_seq;
     int64_t  coffee_anim_until_ms;
 
     lv_obj_t *eq_bars[NUM_EQ_BARS];
@@ -482,8 +483,9 @@ static void ui_anim_cb(lv_timer_t *t)
     bool ota_on    = ota_updater_is_active();
     int  voice_lvl = audio_es8311_get_level();
 
-    /* 1. Portrait Stage Priority: Live Camera > 25fps Rotating MJPEG Anim > Static Fallback */
-    anim_player_set_paused(cam_on || ota_on);
+    bool look_on   = (now_ms < st.live_look_until_ms) && !cam_on && !ota_on && !speaking && !listening && !music_fun;
+    /* 1. Portrait Stage Priority: Live Camera > Live Look Showcase > 25fps Rotating MJPEG Anim > Static Fallback */
+    anim_player_set_paused(cam_on || ota_on || look_on);
 
     if (cam_on) {
         uint32_t cseq = 0;
@@ -492,6 +494,15 @@ static void ui_anim_cb(lv_timer_t *t)
             s_ui.last_cam_seq = cseq;
             s_ui.cur_portrait = cam_dsc;
             lv_image_set_src(s_ui.portrait_img, cam_dsc);
+            lv_obj_invalidate(s_ui.portrait_img);
+        }
+    } else if (look_on) {
+        uint32_t lseq = 0;
+        const lv_image_dsc_t *look_dsc = net_hub_get_live_look_dsc(&lseq);
+        if (look_dsc && (lseq != s_ui.last_look_seq || s_ui.cur_portrait != look_dsc)) {
+            s_ui.last_look_seq = lseq;
+            s_ui.cur_portrait = look_dsc;
+            lv_image_set_src(s_ui.portrait_img, look_dsc);
             lv_obj_invalidate(s_ui.portrait_img);
         }
     } else {
@@ -701,7 +712,7 @@ static void ui_anim_cb(lv_timer_t *t)
     if (s_ui.thought_strip) {
         bool fresh_t = (now_ms < s_ui.thought_highlight_until_ms);
         lv_obj_set_style_border_color(s_ui.thought_strip,
-                                      fresh_t ? COL_MAGENTA : lv_color_hex(th->border), 0);
+                                      fresh_t ? COL_MAGENTA : lv_color_hex(th->card_edge), 0);
         lv_obj_set_style_border_width(s_ui.thought_strip, fresh_t ? 2 : 1, 0);
     }
 
