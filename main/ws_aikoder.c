@@ -101,7 +101,7 @@ static void send_hello_packet(void)
     cJSON *root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "type", "hello");
     cJSON_AddStringToObject(root, "device", "Sophia-P4-V3");
-    cJSON_AddStringToObject(root, "fw", "r23");
+    cJSON_AddStringToObject(root, "fw", "r24");
     cJSON_AddBoolToObject(root, "ota", true);
     cJSON_AddBoolToObject(root, "wakeword", s_wakeword_ready);
     cJSON_AddBoolToObject(root, "sd_ok", sd_storage_is_mounted());
@@ -190,6 +190,16 @@ static void handle_text_frame(const char *txt, size_t len)
         const cJSON *u = cJSON_GetObjectItemCaseSensitive(root, "url");
         const char *url = (cJSON_IsString(u) && u->valuestring) ? u->valuestring : NULL;
         ota_updater_start(url);
+    } else if (strcmp(type, "thought") == 0) {
+        const cJSON *tx = cJSON_GetObjectItemCaseSensitive(root, "text");
+        const cJSON *md = cJSON_GetObjectItemCaseSensitive(root, "mood");
+        const cJSON *tm = cJSON_GetObjectItemCaseSensitive(root, "time");
+        if (cJSON_IsString(tx) && tx->valuestring && tx->valuestring[0]) {
+            net_hub_set_thought(
+                tx->valuestring,
+                (cJSON_IsString(md) && md->valuestring) ? md->valuestring : NULL,
+                (cJSON_IsString(tm) && tm->valuestring) ? tm->valuestring : NULL);
+        }
     } else if (strcmp(type, "next_clip") == 0) {
         anim_player_next_clip();
     }

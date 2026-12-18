@@ -29,6 +29,10 @@ typedef struct {
     char user_mood[48];
     char weather_line[64];
     char status_note[96];
+    char last_thought[384];
+    char thought_mood[24];
+    char thought_time[12];
+    int64_t thought_ms;
 
     int heart_rate;
     int spo2;
@@ -66,6 +70,7 @@ void net_hub_set_weather(const char *weather_line);
 void net_hub_set_pc_music(bool playing);
 void net_hub_trigger_tg_flash(void);
 void net_hub_set_dj_frame(uint8_t beat, uint8_t energy, const uint8_t bands[12]);
+void net_hub_set_thought(const char *thought, const char *mood, const char *time_str);
 
 #ifdef __cplusplus
 }

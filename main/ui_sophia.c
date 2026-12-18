@@ -1,5 +1,6 @@
 #include "ui_sophia.h"
 #include "sophia_portraits.h"
+#include "sophia_font_ru16.h"
 #include "sd_storage.h"
 #include "anim_player.h"
 #include "net_hub.h"
@@ -185,7 +186,13 @@ typedef struct {
     bool       has_border_col;
 
     lv_obj_t *lbl_routine;
+    lv_obj_t *thought_strip;
     lv_obj_t *lbl_note;
+    lv_obj_t *thought_overlay;
+    lv_obj_t *lbl_thought_meta;
+    lv_obj_t *lbl_thought_full;
+    int64_t   last_thought_ms_shown;
+    int64_t   thought_highlight_until_ms;
 
     /* Living Core bars */
     lv_obj_t *bar_energy;
@@ -399,6 +406,35 @@ static lv_obj_t *make_action_btn(lv_obj_t *parent, int x, int y, int w, int h,
     lv_obj_center(lbl);
     if (out_lbl) *out_lbl = lbl;
     return btn;
+}
+
+static void thought_close_cb(lv_event_t *e)
+{
+    (void)e;
+    if (s_ui.thought_overlay) {
+        lv_obj_add_flag(s_ui.thought_overlay, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void thought_open_cb(lv_event_t *e)
+{
+    (void)e;
+    sophia_state_t st;
+    net_hub_get_state(&st);
+    if (!s_ui.thought_overlay) return;
+    if (st.last_thought[0]) {
+        char meta[64];
+        snprintf(meta, sizeof(meta), "SOPHIA'S MIND  |  %s  |  %s",
+                 st.thought_mood[0] ? st.thought_mood : st.emotion,
+                 st.thought_time[0] ? st.thought_time : "live");
+        lv_label_set_text(s_ui.lbl_thought_meta, meta);
+        lv_label_set_text(s_ui.lbl_thought_full, st.last_thought);
+    } else {
+        lv_label_set_text(s_ui.lbl_thought_meta, "SOPHIA'S MIND");
+        lv_label_set_text(s_ui.lbl_thought_full, st.status_note);
+    }
+    lv_obj_clear_flag(s_ui.thought_overlay, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(s_ui.thought_overlay);
 }
 
 static void face_tap_cb(lv_event_t *e)
@@ -646,9 +682,28 @@ static void ui_anim_cb(lv_timer_t *t)
     lv_label_set_text(s_ui.lbl_routine, rt);
     const char *ota_msg = ota_on ? ota_updater_get_status() : NULL;
     const char *cam_msg = camera_ov02c10_status_msg();
-    lv_label_set_text(s_ui.lbl_note,
-                      (ota_msg && ota_msg[0]) ? ota_msg :
-                      ((cam_msg && cam_msg[0]) ? cam_msg : st.status_note));
+    if (st.thought_ms > 0 && st.thought_ms != s_ui.last_thought_ms_shown) {
+        s_ui.last_thought_ms_shown = st.thought_ms;
+        s_ui.thought_highlight_until_ms = now_ms + 12000;
+        if (s_ui.lbl_thought_full && st.last_thought[0]) {
+            char meta[64];
+            snprintf(meta, sizeof(meta), "SOPHIA'S MIND  |  %s  |  %s",
+                     st.thought_mood[0] ? st.thought_mood : st.emotion,
+                     st.thought_time[0] ? st.thought_time : "live");
+            lv_label_set_text(s_ui.lbl_thought_meta, meta);
+            lv_label_set_text(s_ui.lbl_thought_full, st.last_thought);
+        }
+    }
+    const char *note_txt = (ota_msg && ota_msg[0]) ? ota_msg :
+                           ((cam_msg && cam_msg[0]) ? cam_msg :
+                           (st.last_thought[0] ? st.last_thought : st.status_note));
+    lv_label_set_text(s_ui.lbl_note, note_txt);
+    if (s_ui.thought_strip) {
+        bool fresh_t = (now_ms < s_ui.thought_highlight_until_ms);
+        lv_obj_set_style_border_color(s_ui.thought_strip,
+                                      fresh_t ? COL_MAGENTA : lv_color_hex(th->border), 0);
+        lv_obj_set_style_border_width(s_ui.thought_strip, fresh_t ? 2 : 1, 0);
+    }
 
     lv_bar_set_value(s_ui.bar_energy, st.energy, LV_ANIM_ON);
     lv_bar_set_value(s_ui.bar_oxy,    st.oxytocin, LV_ANIM_ON);
@@ -768,10 +823,28 @@ void ui_sophia_init(lv_display_t *disp)
     lv_obj_set_style_text_font(s_ui.lbl_routine, &lv_font_montserrat_20, 0);
     lv_obj_set_pos(s_ui.lbl_routine, 16, 404);
 
-    s_ui.lbl_note = lv_label_create(left);
-    lv_label_set_text(s_ui.lbl_note, "Tap Sophia to pet | TALK for voice");
-    lv_obj_set_style_text_font(s_ui.lbl_note, &lv_font_montserrat_16, 0);
-    lv_obj_set_pos(s_ui.lbl_note, 16, 438);
+    s_ui.thought_strip = lv_obj_create(left);
+    lv_obj_set_size(s_ui.thought_strip, 392, 40);
+    lv_obj_set_pos(s_ui.thought_strip, 2, 434);
+    lv_obj_set_style_radius(s_ui.thought_strip, 10, 0);
+    lv_obj_set_style_bg_color(s_ui.thought_strip, lv_color_hex(0x0D1526), 0);
+    lv_obj_set_style_bg_opa(s_ui.thought_strip, LV_OPA_80, 0);
+    lv_obj_set_style_border_color(s_ui.thought_strip, lv_color_hex(0x284068), 0);
+    lv_obj_set_style_border_width(s_ui.thought_strip, 1, 0);
+    lv_obj_set_style_pad_hor(s_ui.thought_strip, 10, 0);
+    lv_obj_set_style_pad_ver(s_ui.thought_strip, 6, 0);
+    lv_obj_clear_flag(s_ui.thought_strip, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(s_ui.thought_strip, LV_OBJ_FLAG_EVENT_BUBBLE);
+    lv_obj_add_flag(s_ui.thought_strip, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_ui.thought_strip, thought_open_cb, LV_EVENT_CLICKED, NULL);
+
+    s_ui.lbl_note = lv_label_create(s_ui.thought_strip);
+    lv_label_set_text(s_ui.lbl_note, "Tap Sophia to pet | Tap here for mind");
+    lv_obj_set_style_text_font(s_ui.lbl_note, &sophia_font_ru16, 0);
+    lv_obj_set_width(s_ui.lbl_note, 370);
+    lv_label_set_long_mode(s_ui.lbl_note, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    lv_obj_align(s_ui.lbl_note, LV_ALIGN_LEFT_MID, 0, 0);
+    lv_obj_clear_flag(s_ui.lbl_note, LV_OBJ_FLAG_CLICKABLE);
 
     /* Right Top Card: Living Core (556 x 220) */
     lv_obj_t *core = make_card(scr, 452, 86, 556, 220);
@@ -817,6 +890,57 @@ void ui_sophia_init(lv_display_t *disp)
     s_ui.btn_lbls[0] = s_ui.lbl_talk;
 
     /* Load saved UI theme from NVS and apply immediately */
+    /* Thought Bubble Modal Overlay (tap thought strip to inspect full Russian thought) */
+    s_ui.thought_overlay = lv_obj_create(scr);
+    lv_obj_set_size(s_ui.thought_overlay, 1024, 600);
+    lv_obj_set_pos(s_ui.thought_overlay, 0, 0);
+    lv_obj_set_style_bg_color(s_ui.thought_overlay, lv_color_hex(0x050814), 0);
+    lv_obj_set_style_bg_opa(s_ui.thought_overlay, LV_OPA_70, 0);
+    lv_obj_set_style_border_width(s_ui.thought_overlay, 0, 0);
+    lv_obj_set_style_radius(s_ui.thought_overlay, 0, 0);
+    lv_obj_clear_flag(s_ui.thought_overlay, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(s_ui.thought_overlay, thought_close_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *tcard = lv_obj_create(s_ui.thought_overlay);
+    lv_obj_set_size(tcard, 740, 280);
+    lv_obj_center(tcard);
+    lv_obj_set_style_bg_color(tcard, lv_color_hex(0x11182C), 0);
+    lv_obj_set_style_bg_opa(tcard, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(tcard, COL_CYAN, 0);
+    lv_obj_set_style_border_width(tcard, 2, 0);
+    lv_obj_set_style_radius(tcard, 18, 0);
+    lv_obj_set_style_pad_all(tcard, 22, 0);
+    lv_obj_clear_flag(tcard, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(tcard, LV_OBJ_FLAG_EVENT_BUBBLE);
+
+    s_ui.lbl_thought_meta = lv_label_create(tcard);
+    lv_label_set_text(s_ui.lbl_thought_meta, "SOPHIA'S MIND");
+    lv_obj_set_style_text_font(s_ui.lbl_thought_meta, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(s_ui.lbl_thought_meta, COL_CYAN, 0);
+    lv_obj_set_pos(s_ui.lbl_thought_meta, 0, 0);
+
+    s_ui.lbl_thought_full = lv_label_create(tcard);
+    lv_label_set_text(s_ui.lbl_thought_full, "");
+    lv_obj_set_style_text_font(s_ui.lbl_thought_full, &sophia_font_ru16, 0);
+    lv_obj_set_style_text_color(s_ui.lbl_thought_full, lv_color_hex(0xF0F6FF), 0);
+    lv_obj_set_width(s_ui.lbl_thought_full, 692);
+    lv_label_set_long_mode(s_ui.lbl_thought_full, LV_LABEL_LONG_WRAP);
+    lv_obj_set_pos(s_ui.lbl_thought_full, 0, 36);
+
+    lv_obj_t *btn_close = lv_button_create(tcard);
+    lv_obj_set_size(btn_close, 120, 40);
+    lv_obj_align(btn_close, LV_ALIGN_BOTTOM_RIGHT, 0, 0);
+    lv_obj_set_style_bg_color(btn_close, COL_CYAN, 0);
+    lv_obj_set_style_radius(btn_close, 10, 0);
+    lv_obj_add_event_cb(btn_close, thought_close_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *lbl_c = lv_label_create(btn_close);
+    lv_label_set_text(lbl_c, "CLOSE");
+    lv_obj_set_style_text_font(lbl_c, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(lbl_c, lv_color_hex(0x090D18), 0);
+    lv_obj_center(lbl_c);
+
+    lv_obj_add_flag(s_ui.thought_overlay, LV_OBJ_FLAG_HIDDEN);
+
     apply_ui_theme(load_saved_theme_idx());
 
     /* 25 FPS (40ms) smooth animation timer */

@@ -11,6 +11,7 @@ idf_component_register(
         "ota_updater.c"
         "ui_sophia.c"
         "sophia_portraits.c"
+        "sophia_font_ru16.c"
     INCLUDE_DIRS "."
     REQUIRES
         nvs_flash

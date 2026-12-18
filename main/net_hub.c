@@ -40,6 +40,41 @@ typedef struct {
     char action[32];
 } hub_cmd_t;
 
+static void copy_utf8_clean(char *dst, size_t dst_sz, const char *src, const char *fallback)
+{
+    if (!dst || dst_sz == 0) return;
+    if (!src || !src[0]) {
+        snprintf(dst, dst_sz, "%s", fallback ? fallback : "");
+        return;
+    }
+    size_t j = 0;
+    const unsigned char *p = (const unsigned char *)src;
+    while (*p && j + 1 < dst_sz) {
+        unsigned char c = *p;
+        if (c == '\r' || c == '\n' || c == '\t') {
+            if (j > 0 && dst[j - 1] != ' ') dst[j++] = ' ';
+            p++;
+        } else if (c < 0x20) {
+            p++;
+        } else if (c < 0x80) {
+            dst[j++] = (char)c;
+            p++;
+        } else {
+            /* Determine UTF-8 sequence length and copy whole codepoint if it fits */
+            size_t seq = (c >= 0xF0) ? 4 : (c >= 0xE0) ? 3 : (c >= 0xC0) ? 2 : 1;
+            if (j + seq >= dst_sz) break;
+            bool ok = true;
+            for (size_t k = 1; k < seq; k++) {
+                if ((p[k] & 0xC0) != 0x80) { ok = false; break; }
+            }
+            if (!ok) { p++; continue; }
+            for (size_t k = 0; k < seq; k++) dst[j++] = (char)p[k];
+            p += seq;
+        }
+    }
+    dst[j] = '\0';
+}
+
 static void copy_ascii_clean(char *dst, size_t dst_sz, const char *src, const char *fallback)
 {
     if (!src || !src[0]) {
@@ -235,6 +270,14 @@ static void poll_hub_once(void)
         char cond_clean[32];
         copy_ascii_clean(cond_clean, sizeof(cond_clean), cond, "Zaporizhzhia");
         snprintf(s_state.weather_line, sizeof(s_state.weather_line), "%+d C | %s", tc, cond_clean);
+    }
+
+    const char *lt = json_str(root, "last_thought");
+    if (lt && lt[0] && strcmp(s_state.last_thought, lt) != 0) {
+        copy_utf8_clean(s_state.last_thought, sizeof(s_state.last_thought), lt, "");
+        if (s_state.thought_ms == 0) {
+            s_state.thought_ms = esp_timer_get_time() / 1000;
+        }
     }
 
     const cJSON *active = alert ? cJSON_GetObjectItemCaseSensitive(alert, "active") : NULL;
@@ -528,3 +571,18 @@ void net_hub_set_dj_frame(uint8_t beat, uint8_t energy, const uint8_t bands[12])
 
 bool net_hub_is_listening(void)    { return s_voice_listening; }
 bool net_hub_is_voice_active(void) { return s_voice_active; }
+
+void net_hub_set_thought(const char *thought, const char *mood, const char *time_str)
+{
+    if (!s_state_mux || !thought || !thought[0]) return;
+    xSemaphoreTake(s_state_mux, portMAX_DELAY);
+    copy_utf8_clean(s_state.last_thought, sizeof(s_state.last_thought), thought, "");
+    if (mood && mood[0]) {
+        copy_ascii_clean(s_state.thought_mood, sizeof(s_state.thought_mood), mood, "neutral");
+    }
+    if (time_str && time_str[0]) {
+        copy_ascii_clean(s_state.thought_time, sizeof(s_state.thought_time), time_str, "");
+    }
+    s_state.thought_ms = esp_timer_get_time() / 1000;
+    xSemaphoreGive(s_state_mux);
+}
