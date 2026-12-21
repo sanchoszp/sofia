@@ -213,7 +213,7 @@ static esp_err_t http_anim_upload_handler(httpd_req_t *req)
 
         char resp[192];
         snprintf(resp, sizeof(resp),
-                 "{"ok":true,"clip":"%s.mjpg","bytes":%u,"total_clips":%d}",
+                 "{\"ok\":true,\"clip\":\"%s.mjpg\",\"bytes\":%u,\"total_clips\":%d}",
                  stem, (unsigned)total_written, anim_player_clip_count());
         httpd_resp_set_type(req, "application/json");
         httpd_resp_sendstr(req, resp);
@@ -255,7 +255,7 @@ static esp_err_t http_anim_list_handler(httpd_req_t *req)
         httpd_resp_sendstr(req, out);
         free(out);
     } else {
-        httpd_resp_sendstr(req, "{"clips":[]}");
+        httpd_resp_sendstr(req, "{\"clips\":[]}");
     }
     return ESP_OK;
 }
