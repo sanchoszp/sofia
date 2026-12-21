@@ -498,7 +498,7 @@ static void thought_open_cb(lv_event_t *e)
     net_hub_get_state(&st);
     if (!s_ui.thought_overlay) return;
     if (st.last_thought[0]) {
-        char meta[64];
+        char meta[128];
         snprintf(meta, sizeof(meta), "МЫСЛИ СОФИИ  |  %s  |  %s",
                  st.thought_mood[0] ? st.thought_mood : st.emotion,
                  st.thought_time[0] ? st.thought_time : "live");
@@ -796,7 +796,7 @@ static void ui_anim_cb(lv_timer_t *t)
         s_ui.last_thought_ms_shown = st.thought_ms;
         s_ui.thought_highlight_until_ms = now_ms + 12000;
         if (st.last_thought[0]) {
-            char meta[72];
+            char meta[128];
             snprintf(meta, sizeof(meta), "МЫСЛИ СОФИИ  |  %s  |  %s",
                      st.thought_mood[0] ? st.thought_mood : st.emotion,
                      st.thought_time[0] ? st.thought_time : "live");
@@ -817,13 +817,13 @@ static void ui_anim_cb(lv_timer_t *t)
     lv_bar_set_value(s_ui.bar_stress, st.stress, LV_ANIM_ON);
     lv_bar_set_value(s_ui.bar_bored,  st.boredom, LV_ANIM_ON);
 
-    char tmp[64];
+    char tmp[128];
     snprintf(tmp, sizeof(tmp), "%d%%", st.energy);   lv_label_set_text(s_ui.val_energy, tmp);
     snprintf(tmp, sizeof(tmp), "%d%%", st.oxytocin); lv_label_set_text(s_ui.val_oxy, tmp);
     snprintf(tmp, sizeof(tmp), "%d%%", st.stress);   lv_label_set_text(s_ui.val_stress, tmp);
     snprintf(tmp, sizeof(tmp), "%d%%", st.boredom);  lv_label_set_text(s_ui.val_bored, tmp);
 
-    char pres[128];
+    char pres[160];
     snprintf(pres, sizeof(pres), "Саша: %s  |  Настрой: %s", st.user_location, st.user_mood);
     lv_label_set_text(s_ui.lbl_presence, pres);
 
@@ -870,7 +870,7 @@ static void ui_anim_cb(lv_timer_t *t)
     snprintf(tmp, sizeof(tmp), "Очередь запросов: %d", st.ace_in_flight);
     lv_label_set_text(s_ui.lbl_ace_flight, tmp);
 
-    char vit[180];
+    char vit[256];
     if (st.heart_rate > 0 || st.steps > 0) {
         snprintf(vit, sizeof(vit),
                  "Пульс: %d уд/мин\nКислород SpO2: %d%%\nШаги сегодня: %d\nСон: %.1f ч",
@@ -880,7 +880,7 @@ static void ui_anim_cb(lv_timer_t *t)
     }
     lv_label_set_text(s_ui.lbl_vitals, vit);
 
-    char diag[300];
+    char diag[384];
     snprintf(diag, sizeof(diag),
              "Прошивка: Sophia P4-V3 r27\n"
              "PPA 2D-ускоритель: %s (440x440)\n"
@@ -899,7 +899,7 @@ static void ui_anim_cb(lv_timer_t *t)
     for (int i = 0; i < MAX_TUYA_DEVS; i++) {
         if (i < st.tuya_count) {
             snprintf(s_ui.tuya_ids[i], sizeof(s_ui.tuya_ids[i]), "%s", st.tuya_devs[i].id);
-            char btxt[72];
+            char btxt[128];
             snprintf(btxt, sizeof(btxt), "%s\n[%s]",
                      st.tuya_devs[i].name, st.tuya_devs[i].is_on ? "ВКЛ" : "ВЫКЛ");
             lv_label_set_text(s_ui.tuya_lbls[i], btxt);
