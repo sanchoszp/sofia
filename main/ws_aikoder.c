@@ -562,7 +562,7 @@ static void ws_supervisor_task(void *arg)
 {
     (void)arg;
     while (1) {
-        sophia_state_t st;
+        static sophia_state_t st;
         net_hub_get_state(&st);
         if (st.wifi_connected) break;
         vTaskDelay(pdMS_TO_TICKS(300));
@@ -607,7 +607,7 @@ esp_err_t ws_aikoder_start(void)
     s_ws_tx_mux = xSemaphoreCreateMutex();
     if (!s_ws_tx_mux) return ESP_ERR_NO_MEM;
 
-    xTaskCreatePinnedToCore(ws_supervisor_task, "ws_sup", 4096,  NULL, 4, NULL, 0);
+    xTaskCreatePinnedToCore(ws_supervisor_task, "ws_sup", 8192,  NULL, 4, NULL, 0);
     xTaskCreatePinnedToCore(ws_mic_task,        "ws_mic", 16384, NULL, 5, NULL, 0);
     return ESP_OK;
 }

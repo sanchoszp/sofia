@@ -494,7 +494,7 @@ static void thought_close_cb(lv_event_t *e)
 static void thought_open_cb(lv_event_t *e)
 {
     (void)e;
-    sophia_state_t st;
+    static sophia_state_t st;
     net_hub_get_state(&st);
     if (!s_ui.thought_overlay) return;
     if (st.last_thought[0]) {
@@ -538,7 +538,7 @@ static void ui_anim_cb(lv_timer_t *t)
     s_ui.frame++;
     int64_t now_ms = esp_timer_get_time() / 1000;
 
-    sophia_state_t st;
+    static sophia_state_t st;
     net_hub_get_state(&st);
 
     const sophia_theme_t *th = &k_themes[s_ui.theme_idx];
