@@ -211,13 +211,14 @@ static size_t read_next_jpeg_frame(FILE *f, uint8_t *rd_buf, size_t *rd_len, siz
     uint8_t prev = 0;
     if (out_hit_eof) *out_hit_eof = false;
 
-    for (int guard = 0; guard < 16; guard++) {
+    for (int guard = 0; guard < 32; guard++) {
         if (*rd_pos >= *rd_len) {
             *rd_len = fread(rd_buf, 1, ANIM_READ_CHUNK, f);
             *rd_pos = 0;
             if (*rd_len == 0) {
                 /* EOF: rewind and signal clean loop boundary for rotation */
                 if (out_hit_eof) *out_hit_eof = true;
+                clearerr(f);
                 fseek(f, 0, SEEK_SET);
                 *rd_len = fread(rd_buf, 1, ANIM_READ_CHUNK, f);
                 *rd_pos = 0;
@@ -288,7 +289,7 @@ static bool decode_jpeg_to_slot(int slot, const uint8_t *jpg, size_t jpg_len)
         return false;
     }
 
-    /* Hardware 2D PPA SRM upscale: 352x352 -> 448x448 RGB565 at 0% CPU overhead */
+    /* Hardware 2D PPA SRM upscale: 352x352 -> 440x440 RGB565 at 0% CPU overhead */
     if (s_ppa && s_ppa_buf[slot]) {
         ppa_srm_oper_config_t srm = {
             .in = {
@@ -528,7 +529,7 @@ esp_err_t anim_player_start(void)
         return ESP_ERR_NO_MEM;
     }
 
-    /* Init ESP32-P4 Hardware PPA SRM client for zero-CPU 352x352 -> 448x448 scaling */
+    /* Init ESP32-P4 Hardware PPA SRM client for zero-CPU 352x352 -> 440x440 scaling */
     ppa_client_config_t ppa_cfg = {
         .oper_type             = PPA_OPERATION_SRM,
         .max_pending_trans_num = 1,
@@ -539,6 +540,8 @@ esp_err_t anim_player_start(void)
         s_ppa_buf[0] = (uint8_t *)heap_caps_aligned_alloc(128, aligned_sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
         s_ppa_buf[1] = (uint8_t *)heap_caps_aligned_alloc(128, aligned_sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
         if (s_ppa_buf[0] && s_ppa_buf[1]) {
+            memset(s_ppa_buf[0], 0, aligned_sz);
+            memset(s_ppa_buf[1], 0, aligned_sz);
             s_ppa_cap = aligned_sz;
             ESP_LOGI(TAG, "HW PPA SRM scaler ready (352x352 -> %dx%d, %u B x2)",
                      ANIM_PPA_W, ANIM_PPA_H, (unsigned)s_ppa_cap);
@@ -555,7 +558,7 @@ esp_err_t anim_player_start(void)
 
     xTaskCreatePinnedToCore(anim_player_task, "sophia_anim", 6144, NULL, 4, NULL, 0);
     ESP_LOGI(TAG, "HW-JPEG+PPA 25fps MJPEG rotation player ready (%d clips, ppa=%s)",
-             s_clip_count, s_ppa ? "448x448" : "OFF");
+             s_clip_count, s_ppa ? "440x440" : "OFF");
     return ESP_OK;
 }
 

@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define MAX_TUYA_DEVS 4
+#define MAX_TUYA_DEVS 12
 
 typedef struct {
     char id[40];

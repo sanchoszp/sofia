@@ -557,7 +557,7 @@ esp_err_t audio_es8311_init(i2c_master_bus_handle_t i2c_bus)
 
     s_ready = true;
     /* Pin to Core 0 at priority 6 so LVGL on Core 1 never preempts I2S DMA writes */
-    xTaskCreatePinnedToCore(audio_play_task, "sophia_audio", 6144, NULL, 6, NULL, 0);
+    xTaskCreatePinnedToCore(audio_play_task, "sophia_audio", 6144, NULL, 7, NULL, 0);
     ESP_LOGI(TAG, "ES8311 full-duplex ready (PA GPIO %d, MIC DIN GPIO %d, mic=%s, DMA 8x480)",
              BOARD_AUDIO_PA_GPIO, BOARD_I2S_DIN_GPIO, s_mic_ok ? "OK" : "OFF");
     return ESP_OK;

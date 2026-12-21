@@ -27,7 +27,7 @@
 
 #define NUM_EQ_BARS    12
 #define NUM_THEMES     6
-#define MAX_UI_CARDS   14
+#define MAX_UI_CARDS   32
 
 typedef struct {
     const char *name;
@@ -389,12 +389,12 @@ static void make_metric_cell(lv_obj_t *parent, int x, int y, const char *name,
 {
     lv_obj_t *lbl = lv_label_create(parent);
     lv_label_set_text(lbl, name);
-    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_font(lbl, &sophia_font_ru16, 0);
     lv_obj_set_pos(lbl, x, y);
 
     lv_obj_t *bar = lv_bar_create(parent);
-    lv_obj_set_pos(bar, x + 70, y + 3);
-    lv_obj_set_size(bar, 114, 10);
+    lv_obj_set_pos(bar, x + 78, y + 4);
+    lv_obj_set_size(bar, 106, 10);
     lv_bar_set_range(bar, 0, 100);
     lv_obj_set_style_radius(bar, 5, LV_PART_MAIN);
     lv_obj_set_style_radius(bar, 5, LV_PART_INDICATOR);
@@ -499,13 +499,13 @@ static void thought_open_cb(lv_event_t *e)
     if (!s_ui.thought_overlay) return;
     if (st.last_thought[0]) {
         char meta[64];
-        snprintf(meta, sizeof(meta), "SOPHIA'S MIND  |  %s  |  %s",
+        snprintf(meta, sizeof(meta), "МЫСЛИ СОФИИ  |  %s  |  %s",
                  st.thought_mood[0] ? st.thought_mood : st.emotion,
                  st.thought_time[0] ? st.thought_time : "live");
         lv_label_set_text(s_ui.lbl_thought_meta, meta);
         lv_label_set_text(s_ui.lbl_thought_full, st.last_thought);
     } else {
-        lv_label_set_text(s_ui.lbl_thought_meta, "SOPHIA'S MIND");
+        lv_label_set_text(s_ui.lbl_thought_meta, "МЫСЛИ СОФИИ");
         lv_label_set_text(s_ui.lbl_thought_full, st.status_note);
     }
     lv_obj_clear_flag(s_ui.thought_overlay, LV_OBJ_FLAG_HIDDEN);
@@ -621,9 +621,7 @@ static void ui_anim_cb(lv_timer_t *t)
 
     /* 2. Neon Portrait Border */
     lv_color_t accent = c_pri;
-    if (st.sky_critical || st.air_alert) {
-        accent = ((s_ui.frame / 10) % 2 == 0) ? COL_RED : COL_AMBER;
-    } else if (ota_on) {
+    if (ota_on) {
         accent = COL_CYAN;
     } else if (cam_on) {
         accent = COL_GREEN;
@@ -650,19 +648,9 @@ static void ui_anim_cb(lv_timer_t *t)
         lv_obj_set_style_border_color(s_ui.portrait_frame, accent, 0);
     }
 
-    /* 3. Sky-Watch CRITICAL Pulsing Red Alert Overlay */
+    /* 3. Sky-Watch overlay removed per user request (24/7 alert region — header ALERT pill only) */
     if (s_ui.sky_banner) {
-        bool show_sky = (st.sky_critical || st.air_alert) && (now_ms >= s_ui.sky_dismiss_until_ms);
-        if (show_sky) {
-            lv_obj_clear_flag(s_ui.sky_banner, LV_OBJ_FLAG_HIDDEN);
-            bool pulse = ((s_ui.frame / 8) % 2 == 0);
-            lv_obj_set_style_bg_color(s_ui.sky_banner,
-                                      pulse ? lv_color_hex(0x6B0818) : lv_color_hex(0x3D050E), 0);
-            lv_obj_set_style_border_color(s_ui.sky_banner,
-                                          pulse ? COL_RED : COL_AMBER, 0);
-        } else {
-            lv_obj_add_flag(s_ui.sky_banner, LV_OBJ_FLAG_HIDDEN);
-        }
+        lv_obj_add_flag(s_ui.sky_banner, LV_OBJ_FLAG_HIDDEN);
     }
 
     /* 4. 12-band Live RMS / DJ Equalizer directly below PPA avatar */
@@ -690,9 +678,13 @@ static void ui_anim_cb(lv_timer_t *t)
             float w = 0.5f + 0.5f * sinf((float)s_ui.frame * 0.10f + (float)i * 0.55f);
             h = 5 + (int)(w * 5.0f);
         }
-        lv_obj_set_size(s_ui.eq_bars[i], 14, h);
-        lv_obj_set_y(s_ui.eq_bars[i], 476 - h / 2);
-        lv_obj_set_style_bg_color(s_ui.eq_bars[i], bar_col, 0);
+        static int s_last_eq_h[NUM_EQ_BARS] = {0};
+        if (h != s_last_eq_h[i] || (s_ui.frame % 10 == 0)) {
+            s_last_eq_h[i] = h;
+            lv_obj_set_size(s_ui.eq_bars[i], 14, h);
+            lv_obj_set_y(s_ui.eq_bars[i], 472 - h / 2);
+            lv_obj_set_style_bg_color(s_ui.eq_bars[i], bar_col, 0);
+        }
     }
 
     /* 5. Update telemetry, tiles, nav indicators & clock every 10 frames (~330ms) */
@@ -711,11 +703,11 @@ static void ui_anim_cb(lv_timer_t *t)
     }
 
     if (listening || speaking || thinking) {
-        lv_label_set_text(s_ui.lbl_talk, "STOP");
+        lv_label_set_text(s_ui.lbl_talk, "СТОП");
         lv_obj_set_style_bg_color(s_ui.btn_talk, lv_color_hex(0x3D1229), 0);
         lv_obj_set_style_border_color(s_ui.btn_talk, COL_RED, 0);
     } else {
-        lv_label_set_text(s_ui.lbl_talk, "TALK");
+        lv_label_set_text(s_ui.lbl_talk, "ГОЛОС");
         lv_obj_set_style_bg_color(s_ui.btn_talk, lv_color_hex(th->btn_bg), 0);
         lv_obj_set_style_border_color(s_ui.btn_talk, c_sec, 0);
     }
@@ -741,19 +733,19 @@ static void ui_anim_cb(lv_timer_t *t)
         else { snprintf(ota_pill_buf, sizeof(ota_pill_buf), "OTA %d%%", pct); pill_col = COL_CYAN; }
         pill_txt = ota_pill_buf;
     } else if (st.sky_critical || st.air_alert) {
-        pill_txt = "ALERT!";
+        pill_txt = "ТРЕВОГА!";
         pill_col = COL_RED;
     } else if (cam_on) {
-        pill_txt = "CAM LIVE";
+        pill_txt = "КАМЕРА";
         pill_col = COL_GREEN;
     } else if (listening) {
-        pill_txt = "LISTEN";
+        pill_txt = "СЛУШАЕТ";
         pill_col = COL_GREEN;
     } else if (speaking) {
-        pill_txt = "SPEAK";
+        pill_txt = "ГОВОРИТ";
         pill_col = c_sec;
     } else if (thinking) {
-        pill_txt = "THINK";
+        pill_txt = "ДУМАЕТ";
         pill_col = COL_GOLD;
     } else if (music_fun) {
         pill_txt = "PARTY";
@@ -762,10 +754,10 @@ static void ui_anim_cb(lv_timer_t *t)
         pill_txt = "ONLINE";
         pill_col = COL_GREEN;
     } else if (st.hub_online) {
-        pill_txt = "HUB OK";
+        pill_txt = "ХАБ ОК";
         pill_col = COL_GREEN;
     } else if (st.wifi_connected) {
-        pill_txt = "NO HUB";
+        pill_txt = "НЕТ ХАБА";
         pill_col = COL_AMBER;
     }
     lv_label_set_text(s_ui.lbl_status, pill_txt);
@@ -805,7 +797,7 @@ static void ui_anim_cb(lv_timer_t *t)
         s_ui.thought_highlight_until_ms = now_ms + 12000;
         if (st.last_thought[0]) {
             char meta[72];
-            snprintf(meta, sizeof(meta), "SOPHIA'S MIND  |  %s  |  %s",
+            snprintf(meta, sizeof(meta), "МЫСЛИ СОФИИ  |  %s  |  %s",
                      st.thought_mood[0] ? st.thought_mood : st.emotion,
                      st.thought_time[0] ? st.thought_time : "live");
             if (s_ui.lbl_watch_h) lv_label_set_text(s_ui.lbl_watch_h, meta);
@@ -832,73 +824,84 @@ static void ui_anim_cb(lv_timer_t *t)
     snprintf(tmp, sizeof(tmp), "%d%%", st.boredom);  lv_label_set_text(s_ui.val_bored, tmp);
 
     char pres[128];
-    snprintf(pres, sizeof(pres), "Sasha: %s  |  Mood: %s", st.user_location, st.user_mood);
+    snprintf(pres, sizeof(pres), "Саша: %s  |  Настрой: %s", st.user_location, st.user_mood);
     lv_label_set_text(s_ui.lbl_presence, pres);
 
-    /* ---- LEFT TILE: Ace 2 Pro AI Server Telemetry ---- */
+    /* ---- LEFT TILE: Ace 2 Pro AI Server Telemetry (RU) ---- */
     if (st.ace_online) {
-        lv_label_set_text(s_ui.lbl_ace_status, "ONLINE");
+        lv_label_set_text(s_ui.lbl_ace_status, "ОНЛАЙН");
         lv_obj_set_style_text_color(s_ui.lbl_ace_status, COL_GREEN, 0);
     } else {
-        lv_label_set_text(s_ui.lbl_ace_status, "OFFLINE");
+        lv_label_set_text(s_ui.lbl_ace_status, "ОФЛАЙН");
         lv_obj_set_style_text_color(s_ui.lbl_ace_status, COL_AMBER, 0);
     }
-    snprintf(tmp, sizeof(tmp), "Model: %s", st.ace_model[0] ? st.ace_model : "Gemma 4 E4B (:8770)");
+    snprintf(tmp, sizeof(tmp), "Модель: %s", st.ace_model[0] ? st.ace_model : "Gemma 4 E4B (:8770)");
     lv_label_set_text(s_ui.lbl_ace_model, tmp);
 
     snprintf(tmp, sizeof(tmp), "%.1f t/s", st.ace_tps);
     lv_label_set_text(s_ui.lbl_ace_tps, tmp);
 
-    snprintf(tmp, sizeof(tmp), "%d%%", st.ace_batt_pct);
+    if (st.ace_batt_pct >= 0) {
+        snprintf(tmp, sizeof(tmp), "%d%%", st.ace_batt_pct);
+        lv_bar_set_value(s_ui.bar_ace_batt, st.ace_batt_pct, LV_ANIM_ON);
+    } else {
+        snprintf(tmp, sizeof(tmp), "--%%");
+        lv_bar_set_value(s_ui.bar_ace_batt, 0, LV_ANIM_OFF);
+    }
     lv_label_set_text(s_ui.lbl_ace_batt, tmp);
-    lv_bar_set_value(s_ui.bar_ace_batt, st.ace_batt_pct, LV_ANIM_ON);
 
-    snprintf(tmp, sizeof(tmp), "%.1f C", st.ace_temp_c);
+    if (st.ace_temp_c > 0.5f) {
+        snprintf(tmp, sizeof(tmp), "%.1f C", st.ace_temp_c);
+        lv_color_t tcol = (st.ace_temp_c >= 43.0f) ? COL_RED :
+                          ((st.ace_temp_c >= 38.0f) ? COL_AMBER : COL_GREEN);
+        lv_obj_set_style_text_color(s_ui.lbl_ace_temp, tcol, 0);
+        lv_label_set_text(s_ui.lbl_ace_temp_sub,
+                          (st.ace_temp_c >= 43.0f) ? "ПЕРЕГРЕВ" :
+                          ((st.ace_temp_c >= 38.0f) ? "НАГРЕВ" : "НОРМА"));
+    } else {
+        snprintf(tmp, sizeof(tmp), "--.- C");
+        lv_obj_set_style_text_color(s_ui.lbl_ace_temp, lv_color_hex(0x7B8FB2), 0);
+        lv_label_set_text(s_ui.lbl_ace_temp_sub, "НЕТ ДАТЧИКА");
+    }
     lv_label_set_text(s_ui.lbl_ace_temp, tmp);
-    lv_color_t tcol = (st.ace_temp_c >= 43.0f) ? COL_RED :
-                      ((st.ace_temp_c >= 38.0f) ? COL_AMBER : COL_GREEN);
-    lv_obj_set_style_text_color(s_ui.lbl_ace_temp, tcol, 0);
-    lv_label_set_text(s_ui.lbl_ace_temp_sub,
-                      (st.ace_temp_c >= 43.0f) ? "THROTTLE RISK" :
-                      ((st.ace_temp_c >= 38.0f) ? "WARM LOAD" : "COOL / OPTIMAL"));
 
     snprintf(tmp, sizeof(tmp), "%d MB", st.ace_ram_avail_mb);
     lv_label_set_text(s_ui.lbl_ace_ram, tmp);
-    snprintf(tmp, sizeof(tmp), "In-Flight Requests: %d", st.ace_in_flight);
+    snprintf(tmp, sizeof(tmp), "Очередь запросов: %d", st.ace_in_flight);
     lv_label_set_text(s_ui.lbl_ace_flight, tmp);
 
-    char vit[160];
+    char vit[180];
     if (st.heart_rate > 0 || st.steps > 0) {
         snprintf(vit, sizeof(vit),
-                 "Heart Rate: %d bpm\nSpO2: %d%%\nSteps Today: %d\nSleep: %.1f h",
+                 "Пульс: %d уд/мин\nКислород SpO2: %d%%\nШаги сегодня: %d\nСон: %.1f ч",
                  st.heart_rate, st.spo2, st.steps, st.sleep_hours);
     } else {
-        snprintf(vit, sizeof(vit), "Redmi Watch: waiting for vitals sync...");
+        snprintf(vit, sizeof(vit), "Redmi Watch: ожидание данных...");
     }
     lv_label_set_text(s_ui.lbl_vitals, vit);
 
-    char diag[256];
+    char diag[300];
     snprintf(diag, sizeof(diag),
-             "Firmware: Sophia P4-V3 r26\n"
-             "PPA 2D Scaler: %s (448x448)\n"
-             "ESP-SR Audio: %s\n"
-             "Camera ISP: OV02C10 HW AE+AWB\n"
-             "Clips on SD: %d (%s)\n"
-             "Push URL: http://%s:8080",
-             anim_player_ppa_active() ? "ACTIVE" : "STANDBY",
-             ws_aikoder_afe_ready() ? "AFE (AEC+NS+VAD+WN9)" : "WakeNet9",
+             "Прошивка: Sophia P4-V3 r27\n"
+             "PPA 2D-ускоритель: %s (440x440)\n"
+             "Аудио ESP-SR: %s\n"
+             "Камера ISP: OV02C10 AE+AWB\n"
+             "Клипов на microSD: %d (%s)\n"
+             "Push Wi-Fi: http://%s:8080",
+             anim_player_ppa_active() ? "АКТИВЕН" : "ОЖИДАНИЕ",
+             ws_aikoder_afe_ready() ? "AFE (AEC+VAD+WN9)" : "WakeNet9",
              anim_player_clip_count(),
-             anim_player_current_clip_name()[0] ? anim_player_current_clip_name() : "none",
-             st.local_ip[0] ? st.local_ip : "no-ip");
+             anim_player_current_clip_name()[0] ? anim_player_current_clip_name() : "нет",
+             st.local_ip[0] ? st.local_ip : "нет IP");
     lv_label_set_text(s_ui.lbl_p4_diag, diag);
 
-    /* ---- RIGHT TILE: Command Center ---- */
+    /* ---- RIGHT TILE: Умный дом Tuya (до 12 кнопок) + Компактный бар музыки ---- */
     for (int i = 0; i < MAX_TUYA_DEVS; i++) {
         if (i < st.tuya_count) {
             snprintf(s_ui.tuya_ids[i], sizeof(s_ui.tuya_ids[i]), "%s", st.tuya_devs[i].id);
-            char btxt[64];
+            char btxt[72];
             snprintf(btxt, sizeof(btxt), "%s\n[%s]",
-                     st.tuya_devs[i].name, st.tuya_devs[i].is_on ? "ON" : "OFF");
+                     st.tuya_devs[i].name, st.tuya_devs[i].is_on ? "ВКЛ" : "ВЫКЛ");
             lv_label_set_text(s_ui.tuya_lbls[i], btxt);
             lv_obj_clear_flag(s_ui.tuya_btns[i], LV_OBJ_FLAG_HIDDEN);
             lv_obj_set_style_bg_color(s_ui.tuya_btns[i],
@@ -918,20 +921,9 @@ static void ui_anim_cb(lv_timer_t *t)
         }
     }
 
-    lv_label_set_text(s_ui.lbl_power_status,
-                      st.power_status[0] ? st.power_status : "График ДТЭК: ожидание данных...");
-    lv_label_set_text(s_ui.lbl_power_next,
-                      st.power_next[0] ? st.power_next : "Очередь 3.1 • Космический район");
-
     lv_label_set_text(s_ui.lbl_music_track,
-                      st.music_track[0] ? st.music_track : (st.pc_music ? "PC Audio Active" : "Музыка на паузе"));
-    lv_label_set_text(s_ui.lbl_music_play, st.pc_music ? "PAUSE" : "PLAY");
-
-    snprintf(tmp, sizeof(tmp), "%d", st.userside_active);
-    lv_label_set_text(s_ui.lbl_us_count, tmp);
-    lv_obj_set_style_text_color(s_ui.lbl_us_count, st.userside_active > 0 ? COL_AMBER : COL_GREEN, 0);
-    lv_label_set_text(s_ui.lbl_us_top,
-                      st.userside_top[0] ? st.userside_top : "Нет активных заявок UserSide");
+                      st.music_track[0] ? st.music_track : (st.pc_music ? "Играет музыка на ПК" : "Музыка на паузе"));
+    lv_label_set_text(s_ui.lbl_music_play, st.pc_music ? "СТОП" : "ПУСК");
 }
 
 static void build_left_ai_tile(lv_obj_t *parent)
@@ -954,15 +946,15 @@ static void build_left_ai_tile(lv_obj_t *parent)
 
     s_ui.lbl_ace_model = lv_label_create(hdr);
     lv_label_set_text(s_ui.lbl_ace_model, "Model: Gemma 4 E4B");
-    lv_obj_set_style_text_font(s_ui.lbl_ace_model, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_font(s_ui.lbl_ace_model, &sophia_font_ru16, 0);
     lv_obj_set_style_text_color(s_ui.lbl_ace_model, lv_color_hex(0xECF4FF), 0);
     lv_obj_set_pos(s_ui.lbl_ace_model, 660, 8);
 
     /* 4 KPI Cards (each 236 x 146, gap 16) */
     lv_obj_t *k1 = make_card(parent, 16, 72, 236, 146);
     lv_obj_t *k1h = lv_label_create(k1);
-    lv_label_set_text(k1h, "DECODE SPEED");
-    lv_obj_set_style_text_font(k1h, &lv_font_montserrat_14, 0);
+    lv_label_set_text(k1h, "СКОРОСТЬ");
+    lv_obj_set_style_text_font(k1h, &sophia_font_ru16, 0);
     lv_obj_set_style_text_color(k1h, COL_CYAN, 0);
     lv_obj_set_pos(k1h, 0, 0);
     s_ui.lbl_ace_tps = lv_label_create(k1);
@@ -978,8 +970,8 @@ static void build_left_ai_tile(lv_obj_t *parent)
 
     lv_obj_t *k2 = make_card(parent, 268, 72, 236, 146);
     lv_obj_t *k2h = lv_label_create(k2);
-    lv_label_set_text(k2h, "BATTERY");
-    lv_obj_set_style_text_font(k2h, &lv_font_montserrat_14, 0);
+    lv_label_set_text(k2h, "БАТАРЕЯ");
+    lv_obj_set_style_text_font(k2h, &sophia_font_ru16, 0);
     lv_obj_set_style_text_color(k2h, COL_CYAN, 0);
     lv_obj_set_pos(k2h, 0, 0);
     s_ui.lbl_ace_batt = lv_label_create(k2);
@@ -996,8 +988,8 @@ static void build_left_ai_tile(lv_obj_t *parent)
 
     lv_obj_t *k3 = make_card(parent, 520, 72, 236, 146);
     lv_obj_t *k3h = lv_label_create(k3);
-    lv_label_set_text(k3h, "THERMAL");
-    lv_obj_set_style_text_font(k3h, &lv_font_montserrat_14, 0);
+    lv_label_set_text(k3h, "ТЕМПЕРАТУРА");
+    lv_obj_set_style_text_font(k3h, &sophia_font_ru16, 0);
     lv_obj_set_style_text_color(k3h, COL_CYAN, 0);
     lv_obj_set_pos(k3h, 0, 0);
     s_ui.lbl_ace_temp = lv_label_create(k3);
@@ -1006,15 +998,15 @@ static void build_left_ai_tile(lv_obj_t *parent)
     lv_obj_set_style_text_color(s_ui.lbl_ace_temp, COL_GREEN, 0);
     lv_obj_set_pos(s_ui.lbl_ace_temp, 0, 34);
     s_ui.lbl_ace_temp_sub = lv_label_create(k3);
-    lv_label_set_text(s_ui.lbl_ace_temp_sub, "MONITORING");
-    lv_obj_set_style_text_font(s_ui.lbl_ace_temp_sub, &lv_font_montserrat_14, 0);
+    lv_label_set_text(s_ui.lbl_ace_temp_sub, "НЕТ ДАТЧИКА");
+    lv_obj_set_style_text_font(s_ui.lbl_ace_temp_sub, &sophia_font_ru16, 0);
     lv_obj_set_style_text_color(s_ui.lbl_ace_temp_sub, lv_color_hex(0x7B8FB2), 0);
     lv_obj_set_pos(s_ui.lbl_ace_temp_sub, 0, 96);
 
     lv_obj_t *k4 = make_card(parent, 772, 72, 236, 146);
     lv_obj_t *k4h = lv_label_create(k4);
-    lv_label_set_text(k4h, "FREE RAM & QUEUE");
-    lv_obj_set_style_text_font(k4h, &lv_font_montserrat_14, 0);
+    lv_label_set_text(k4h, "СВОБОДНАЯ ОЗУ");
+    lv_obj_set_style_text_font(k4h, &sophia_font_ru16, 0);
     lv_obj_set_style_text_color(k4h, COL_CYAN, 0);
     lv_obj_set_pos(k4h, 0, 0);
     s_ui.lbl_ace_ram = lv_label_create(k4);
@@ -1023,35 +1015,35 @@ static void build_left_ai_tile(lv_obj_t *parent)
     lv_obj_set_style_text_color(s_ui.lbl_ace_ram, lv_color_hex(0xECF4FF), 0);
     lv_obj_set_pos(s_ui.lbl_ace_ram, 0, 34);
     s_ui.lbl_ace_flight = lv_label_create(k4);
-    lv_label_set_text(s_ui.lbl_ace_flight, "In-Flight Requests: 0");
-    lv_obj_set_style_text_font(s_ui.lbl_ace_flight, &lv_font_montserrat_14, 0);
+    lv_label_set_text(s_ui.lbl_ace_flight, "Очередь запросов: 0");
+    lv_obj_set_style_text_font(s_ui.lbl_ace_flight, &sophia_font_ru16, 0);
     lv_obj_set_style_text_color(s_ui.lbl_ace_flight, lv_color_hex(0x7B8FB2), 0);
     lv_obj_set_pos(s_ui.lbl_ace_flight, 0, 96);
 
     /* Bottom Left: Redmi Watch Vitals (488 x 300) */
     lv_obj_t *wc = make_card(parent, 16, 228, 488, 300);
     lv_obj_t *wh = lv_label_create(wc);
-    lv_label_set_text(wh, "REDMI WATCH VITALS");
-    lv_obj_set_style_text_font(wh, &lv_font_montserrat_16, 0);
+    lv_label_set_text(wh, "ПУЛЬС И СОН (REDMI WATCH)");
+    lv_obj_set_style_text_font(wh, &sophia_font_ru16, 0);
     lv_obj_set_style_text_color(wh, COL_MAGENTA, 0);
     lv_obj_set_pos(wh, 0, 0);
 
     s_ui.lbl_vitals = lv_label_create(wc);
-    lv_label_set_text(s_ui.lbl_vitals, "Waiting for vitals sync...");
-    lv_obj_set_style_text_font(s_ui.lbl_vitals, &lv_font_montserrat_20, 0);
+    lv_label_set_text(s_ui.lbl_vitals, "Ожидание синхронизации часов...");
+    lv_obj_set_style_text_font(s_ui.lbl_vitals, &sophia_font_ru16, 0);
     lv_obj_set_pos(s_ui.lbl_vitals, 0, 40);
 
     /* Bottom Right: ESP32-P4 Hardware Diagnostics (488 x 300) */
     lv_obj_t *dc = make_card(parent, 520, 228, 488, 300);
     lv_obj_t *dh = lv_label_create(dc);
-    lv_label_set_text(dh, "ESP32-P4 HARDWARE SUBSYSTEMS");
-    lv_obj_set_style_text_font(dh, &lv_font_montserrat_16, 0);
+    lv_label_set_text(dh, "ДИАГНОСТИКА ESP32-P4");
+    lv_obj_set_style_text_font(dh, &sophia_font_ru16, 0);
     lv_obj_set_style_text_color(dh, COL_CYAN, 0);
     lv_obj_set_pos(dh, 0, 0);
 
     s_ui.lbl_p4_diag = lv_label_create(dc);
-    lv_label_set_text(s_ui.lbl_p4_diag, "Initializing diagnostics...");
-    lv_obj_set_style_text_font(s_ui.lbl_p4_diag, &lv_font_montserrat_16, 0);
+    lv_label_set_text(s_ui.lbl_p4_diag, "Загрузка диагностики...");
+    lv_obj_set_style_text_font(s_ui.lbl_p4_diag, &sophia_font_ru16, 0);
     lv_obj_set_pos(s_ui.lbl_p4_diag, 0, 36);
 }
 
@@ -1064,11 +1056,13 @@ static void build_center_sophia_tile(lv_obj_t *parent)
 
     /* Zero-mask direct RGB565 blit container (456 x 456 = 4px border around exact 448x448 PPA frame) */
     s_ui.portrait_frame = lv_obj_create(left);
-    lv_obj_set_size(s_ui.portrait_frame, 456, 456);
-    lv_obj_set_pos(s_ui.portrait_frame, 0, 0);
+    lv_obj_set_size(s_ui.portrait_frame, 446, 446);
+    lv_obj_set_pos(s_ui.portrait_frame, 7, 4);
+    lv_obj_set_style_bg_color(s_ui.portrait_frame, lv_color_hex(0x050812), 0);
+    lv_obj_set_style_bg_opa(s_ui.portrait_frame, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(s_ui.portrait_frame, 0, 0);
     lv_obj_set_style_clip_corner(s_ui.portrait_frame, false, 0);
-    lv_obj_set_style_border_width(s_ui.portrait_frame, 4, 0);
+    lv_obj_set_style_border_width(s_ui.portrait_frame, 3, 0);
     lv_obj_set_style_pad_all(s_ui.portrait_frame, 0, 0);
     lv_obj_clear_flag(s_ui.portrait_frame, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_clear_flag(s_ui.portrait_frame, LV_OBJ_FLAG_CLICKABLE);
@@ -1108,19 +1102,19 @@ static void build_center_sophia_tile(lv_obj_t *parent)
     lv_obj_set_style_pad_all(core, 10, 0);
 
     s_ui.lbl_core_h = lv_label_create(core);
-    lv_label_set_text(s_ui.lbl_core_h, "LIVING CORE");
-    lv_obj_set_style_text_font(s_ui.lbl_core_h, &lv_font_montserrat_14, 0);
+    lv_label_set_text(s_ui.lbl_core_h, "ЖИВОЕ ЯДРО");
+    lv_obj_set_style_text_font(s_ui.lbl_core_h, &sophia_font_ru16, 0);
     lv_obj_set_pos(s_ui.lbl_core_h, 0, 0);
 
     s_ui.lbl_presence = lv_label_create(core);
-    lv_label_set_text(s_ui.lbl_presence, "Sasha: home | Mood: calm");
-    lv_obj_set_style_text_font(s_ui.lbl_presence, &lv_font_montserrat_14, 0);
+    lv_label_set_text(s_ui.lbl_presence, "Саша: дома | Настрой: спокоен");
+    lv_obj_set_style_text_font(s_ui.lbl_presence, &sophia_font_ru16, 0);
     lv_obj_set_pos(s_ui.lbl_presence, 130, 0);
 
-    make_metric_cell(core,   0, 26, "Energy", &s_ui.metric_names[0], &s_ui.bar_energy, &s_ui.val_energy);
-    make_metric_cell(core, 242, 26, "Oxy",    &s_ui.metric_names[1], &s_ui.bar_oxy,    &s_ui.val_oxy);
-    make_metric_cell(core,   0, 58, "Stress", &s_ui.metric_names[2], &s_ui.bar_stress, &s_ui.val_stress);
-    make_metric_cell(core, 242, 58, "Bored",  &s_ui.metric_names[3], &s_ui.bar_bored,  &s_ui.val_bored);
+    make_metric_cell(core,   0, 26, "Энергия", &s_ui.metric_names[0], &s_ui.bar_energy, &s_ui.val_energy);
+    make_metric_cell(core, 242, 26, "Близость",    &s_ui.metric_names[1], &s_ui.bar_oxy,    &s_ui.val_oxy);
+    make_metric_cell(core,   0, 58, "Стресс", &s_ui.metric_names[2], &s_ui.bar_stress, &s_ui.val_stress);
+    make_metric_cell(core, 242, 58, "Скука",  &s_ui.metric_names[3], &s_ui.bar_bored,  &s_ui.val_bored);
 
     /* Right Middle Card: SOPHIA'S MIND Thought Panel (504 x 322) */
     lv_obj_t *mind_card = make_card(parent, 504, 126, 504, 322);
@@ -1130,8 +1124,8 @@ static void build_center_sophia_tile(lv_obj_t *parent)
     lv_obj_add_event_cb(mind_card, thought_open_cb, LV_EVENT_CLICKED, NULL);
 
     s_ui.lbl_watch_h = lv_label_create(mind_card);
-    lv_label_set_text(s_ui.lbl_watch_h, "SOPHIA'S MIND");
-    lv_obj_set_style_text_font(s_ui.lbl_watch_h, &lv_font_montserrat_16, 0);
+    lv_label_set_text(s_ui.lbl_watch_h, "МЫСЛИ СОФИИ");
+    lv_obj_set_style_text_font(s_ui.lbl_watch_h, &sophia_font_ru16, 0);
     lv_obj_set_pos(s_ui.lbl_watch_h, 0, 0);
 
     lv_obj_t *mind_scroll = lv_obj_create(mind_card);
@@ -1154,11 +1148,11 @@ static void build_center_sophia_tile(lv_obj_t *parent)
     /* Right Bottom Card: 5 Touch Action Buttons (504 x 74) */
     lv_obj_t *acts = make_card(parent, 504, 456, 504, 74);
     lv_obj_set_style_pad_all(acts, 10, 0);
-    s_ui.btn_talk   = make_action_btn(acts,   0, 0, 94, 50, "TALK",   "TALK",   &s_ui.lbl_talk);
-    s_ui.btn_theme  = make_action_btn(acts, 100, 0, 88, 50, "THEME",  "THEME",  &s_ui.btn_lbls[1]);
-    s_ui.btn_coffee = make_action_btn(acts, 194, 0, 94, 50, "COFFEE", "coffee", &s_ui.btn_lbls[2]);
-    s_ui.btn_soothe = make_action_btn(acts, 294, 0, 94, 50, "SOOTHE", "soothe", &s_ui.btn_lbls[3]);
-    s_ui.btn_cam    = make_action_btn(acts, 394, 0, 86, 50, "CAM",    "CAM",    &s_ui.btn_lbls[4]);
+    s_ui.btn_talk   = make_action_btn(acts,   0, 0, 94, 50, "ГОЛОС",   "TALK",   &s_ui.lbl_talk);
+    s_ui.btn_theme  = make_action_btn(acts, 100, 0, 88, 50, "ТЕМА",  "THEME",  &s_ui.btn_lbls[1]);
+    s_ui.btn_coffee = make_action_btn(acts, 194, 0, 94, 50, "КОФЕ", "coffee", &s_ui.btn_lbls[2]);
+    s_ui.btn_soothe = make_action_btn(acts, 294, 0, 94, 50, "ОБНЯТЬ", "soothe", &s_ui.btn_lbls[3]);
+    s_ui.btn_cam    = make_action_btn(acts, 394, 0, 86, 50, "КАМЕРА",    "CAM",    &s_ui.btn_lbls[4]);
     s_ui.btn_lbls[0] = s_ui.lbl_talk;
 
     /* Pulsing Red Sky-Watch CRITICAL Alert Overlay Banner */
@@ -1192,29 +1186,30 @@ static void build_center_sophia_tile(lv_obj_t *parent)
 
 static void build_right_cmd_tile(lv_obj_t *parent)
 {
-    /* Top Left: Tuya Smart Home 2x2 Controls (488 x 256) */
-    lv_obj_t *tc = make_card(parent, 16, 4, 488, 256);
+    /* Main Card (80% screen): Умный дом Tuya — 4x3 grid (до 12 устройств) */
+    lv_obj_t *tc = make_card(parent, 16, 4, 992, 424);
     lv_obj_t *th = lv_label_create(tc);
-    lv_label_set_text(th, "TUYA SMART HOME");
-    lv_obj_set_style_text_font(th, &lv_font_montserrat_16, 0);
+    lv_label_set_text(th, "УМНЫЙ ДОМ TUYA");
+    lv_obj_set_style_text_font(th, &sophia_font_ru16, 0);
     lv_obj_set_style_text_color(th, COL_CYAN, 0);
     lv_obj_set_pos(th, 0, 0);
 
     for (int i = 0; i < MAX_TUYA_DEVS; i++) {
-        int col = i % 2;
-        int row = i / 2;
+        int col = i % 4;
+        int row = i / 4;
         lv_obj_t *btn = lv_button_create(tc);
-        lv_obj_set_pos(btn, col * 234, 34 + row * 98);
-        lv_obj_set_size(btn, 224, 86);
+        lv_obj_set_pos(btn, col * 244, 34 + row * 122);
+        lv_obj_set_size(btn, 232, 112);
         lv_obj_set_style_border_width(btn, 2, 0);
-        lv_obj_set_style_radius(btn, 12, 0);
+        lv_obj_set_style_radius(btn, 14, 0);
         lv_obj_add_event_cb(btn, tuya_btn_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
 
         lv_obj_t *lbl = lv_label_create(btn);
         lv_label_set_text(lbl, i == 0 ? "Ожидание Tuya..." : "");
         lv_obj_set_style_text_font(lbl, &sophia_font_ru16, 0);
         lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_set_width(lbl, 204);
+        lv_obj_set_width(lbl, 212);
+        lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
         lv_obj_center(lbl);
 
         s_ui.tuya_btns[i] = btn;
@@ -1222,78 +1217,26 @@ static void build_right_cmd_tile(lv_obj_t *parent)
         if (i > 0) lv_obj_add_flag(btn, LV_OBJ_FLAG_HIDDEN);
     }
 
-    /* Top Right: Power Outage Schedule (488 x 256) */
-    lv_obj_t *pc = make_card(parent, 520, 4, 488, 256);
-    lv_obj_t *ph = lv_label_create(pc);
-    lv_label_set_text(ph, "POWER SCHEDULE // ZOE / DTEK");
-    lv_obj_set_style_text_font(ph, &lv_font_montserrat_16, 0);
-    lv_obj_set_style_text_color(ph, COL_GOLD, 0);
-    lv_obj_set_pos(ph, 0, 0);
+    /* Slim Bottom Bar (18% screen): Компактное управление музыкой ПК */
+    lv_obj_t *mc = make_card(parent, 16, 438, 992, 88);
+    lv_obj_set_style_pad_all(mc, 12, 0);
 
-    s_ui.lbl_power_status = lv_label_create(pc);
-    lv_label_set_text(s_ui.lbl_power_status, "Загрузка графика света...");
-    lv_obj_set_style_text_font(s_ui.lbl_power_status, &sophia_font_ru16, 0);
-    lv_obj_set_style_text_color(s_ui.lbl_power_status, lv_color_hex(0xECF4FF), 0);
-    lv_obj_set_width(s_ui.lbl_power_status, 456);
-    lv_label_set_long_mode(s_ui.lbl_power_status, LV_LABEL_LONG_WRAP);
-    lv_obj_set_pos(s_ui.lbl_power_status, 0, 38);
-
-    s_ui.lbl_power_next = lv_label_create(pc);
-    lv_label_set_text(s_ui.lbl_power_next, "");
-    lv_obj_set_style_text_font(s_ui.lbl_power_next, &sophia_font_ru16, 0);
-    lv_obj_set_style_text_color(s_ui.lbl_power_next, COL_AMBER, 0);
-    lv_obj_set_width(s_ui.lbl_power_next, 456);
-    lv_label_set_long_mode(s_ui.lbl_power_next, LV_LABEL_LONG_WRAP);
-    lv_obj_set_pos(s_ui.lbl_power_next, 0, 126);
-
-    /* Bottom Left: PC Music & DJ Controls (488 x 256) */
-    lv_obj_t *mc = make_card(parent, 16, 272, 488, 256);
     lv_obj_t *mh = lv_label_create(mc);
-    lv_label_set_text(mh, "PC MUSIC & DJ CONTROL");
-    lv_obj_set_style_text_font(mh, &lv_font_montserrat_16, 0);
+    lv_label_set_text(mh, "МУЗЫКА ПК");
+    lv_obj_set_style_text_font(mh, &sophia_font_ru16, 0);
     lv_obj_set_style_text_color(mh, COL_MAGENTA, 0);
-    lv_obj_set_pos(mh, 0, 0);
+    lv_obj_set_pos(mh, 0, 2);
 
     s_ui.lbl_music_track = lv_label_create(mc);
     lv_label_set_text(s_ui.lbl_music_track, "Музыка на паузе");
     lv_obj_set_style_text_font(s_ui.lbl_music_track, &sophia_font_ru16, 0);
     lv_obj_set_style_text_color(s_ui.lbl_music_track, lv_color_hex(0xECF4FF), 0);
-    lv_obj_set_width(s_ui.lbl_music_track, 456);
-    lv_label_set_long_mode(s_ui.lbl_music_track, LV_LABEL_LONG_WRAP);
-    lv_obj_set_pos(s_ui.lbl_music_track, 0, 38);
+    lv_obj_set_width(s_ui.lbl_music_track, 650);
+    lv_label_set_long_mode(s_ui.lbl_music_track, LV_LABEL_LONG_DOT);
+    lv_obj_set_pos(s_ui.lbl_music_track, 0, 32);
 
-    s_ui.btn_music_play = make_action_btn(mc, 0, 152, 220, 68, "PLAY", "MUSIC_PLAY", &s_ui.lbl_music_play);
-    s_ui.btn_music_next = make_action_btn(mc, 236, 152, 220, 68, "NEXT >>", "MUSIC_NEXT", NULL);
-
-    /* Bottom Right: UserSide ISP Active Task Counter (488 x 256) */
-    lv_obj_t *uc = make_card(parent, 520, 272, 488, 256);
-    lv_obj_t *uh = lv_label_create(uc);
-    lv_label_set_text(uh, "USERSIDE // ACTIVE TASKS");
-    lv_obj_set_style_text_font(uh, &lv_font_montserrat_16, 0);
-    lv_obj_set_style_text_color(uh, COL_GREEN, 0);
-    lv_obj_set_pos(uh, 0, 0);
-
-    s_ui.lbl_us_count = lv_label_create(uc);
-    lv_label_set_text(s_ui.lbl_us_count, "0");
-    lv_obj_set_style_text_font(s_ui.lbl_us_count, &lv_font_montserrat_36, 0);
-    lv_obj_set_style_text_color(s_ui.lbl_us_count, COL_GREEN, 0);
-    lv_obj_set_pos(s_ui.lbl_us_count, 0, 34);
-
-    lv_obj_t *us_lbl = lv_label_create(uc);
-    lv_label_set_text(us_lbl, "open tasks");
-    lv_obj_set_style_text_font(us_lbl, &lv_font_montserrat_16, 0);
-    lv_obj_set_style_text_color(us_lbl, lv_color_hex(0x7B8FB2), 0);
-    lv_obj_set_pos(us_lbl, 68, 48);
-
-    s_ui.lbl_us_top = lv_label_create(uc);
-    lv_label_set_text(s_ui.lbl_us_top, "Нет активных заявок UserSide");
-    lv_obj_set_style_text_font(s_ui.lbl_us_top, &sophia_font_ru16, 0);
-    lv_obj_set_style_text_color(s_ui.lbl_us_top, lv_color_hex(0xECF4FF), 0);
-    lv_obj_set_width(s_ui.lbl_us_top, 456);
-    lv_label_set_long_mode(s_ui.lbl_us_top, LV_LABEL_LONG_WRAP);
-    lv_obj_set_pos(s_ui.lbl_us_top, 0, 96);
-
-    make_action_btn(uc, 316, 174, 140, 48, "SYNC", "CMD_SYNC", NULL);
+    s_ui.btn_music_play = make_action_btn(mc, 676, 4, 136, 54, "ПУСК",  "MUSIC_PLAY", &s_ui.lbl_music_play);
+    s_ui.btn_music_next = make_action_btn(mc, 824, 4, 136, 54, "СЛЕД.", "MUSIC_NEXT", NULL);
 }
 
 void ui_sophia_init(lv_display_t *disp)
@@ -1310,8 +1253,8 @@ void ui_sophia_init(lv_display_t *disp)
     lv_obj_set_style_pad_all(hdr, 0, 0);
 
     s_ui.lbl_title = lv_label_create(hdr);
-    lv_label_set_text(s_ui.lbl_title, "SOPHIA // P4");
-    lv_obj_set_style_text_font(s_ui.lbl_title, &lv_font_montserrat_20, 0);
+    lv_label_set_text(s_ui.lbl_title, "СОФИЯ // P4");
+    lv_obj_set_style_text_font(s_ui.lbl_title, &sophia_font_ru16, 0);
     lv_obj_set_pos(s_ui.lbl_title, 14, 12);
 
     s_ui.pill_status = lv_obj_create(hdr);
@@ -1323,17 +1266,17 @@ void ui_sophia_init(lv_display_t *disp)
     lv_obj_clear_flag(s_ui.pill_status, LV_OBJ_FLAG_SCROLLABLE);
 
     s_ui.lbl_status = lv_label_create(s_ui.pill_status);
-    lv_label_set_text(s_ui.lbl_status, "BOOT");
-    lv_obj_set_style_text_font(s_ui.lbl_status, &lv_font_montserrat_14, 0);
+    lv_label_set_text(s_ui.lbl_status, "СТАРТ");
+    lv_obj_set_style_text_font(s_ui.lbl_status, &sophia_font_ru16, 0);
     lv_obj_center(s_ui.lbl_status);
 
     s_ui.lbl_weather = lv_label_create(hdr);
     lv_label_set_text(s_ui.lbl_weather, "-- C");
-    lv_obj_set_style_text_font(s_ui.lbl_weather, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_font(s_ui.lbl_weather, &sophia_font_ru16, 0);
     lv_obj_set_pos(s_ui.lbl_weather, 282, 14);
 
     /* 3-Tile Quick Nav Pills: [AI] [SOPHIA] [CMD] */
-    static const char *k_nav_names[3] = { "AI", "SOPHIA", "CMD" };
+    static const char *k_nav_names[3] = { "ИИ", "СОФИЯ", "ДОМ" };
     static const int k_nav_x[3] = { 496, 558, 650 };
     static const int k_nav_w[3] = { 54, 84, 62 };
     for (int i = 0; i < 3; i++) {
@@ -1345,7 +1288,7 @@ void ui_sophia_init(lv_display_t *disp)
         lv_obj_add_event_cb(nb, nav_tile_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
         lv_obj_t *nl = lv_label_create(nb);
         lv_label_set_text(nl, k_nav_names[i]);
-        lv_obj_set_style_text_font(nl, &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_font(nl, &sophia_font_ru16, 0);
         lv_obj_center(nl);
         s_ui.nav_btns[i] = nb;
         s_ui.nav_lbls[i] = nl;
@@ -1403,8 +1346,8 @@ void ui_sophia_init(lv_display_t *disp)
     lv_obj_clear_flag(tcard, LV_OBJ_FLAG_EVENT_BUBBLE);
 
     s_ui.lbl_thought_meta = lv_label_create(tcard);
-    lv_label_set_text(s_ui.lbl_thought_meta, "SOPHIA'S MIND");
-    lv_obj_set_style_text_font(s_ui.lbl_thought_meta, &lv_font_montserrat_16, 0);
+    lv_label_set_text(s_ui.lbl_thought_meta, "МЫСЛИ СОФИИ");
+    lv_obj_set_style_text_font(s_ui.lbl_thought_meta, &sophia_font_ru16, 0);
     lv_obj_set_style_text_color(s_ui.lbl_thought_meta, COL_CYAN, 0);
     lv_obj_set_pos(s_ui.lbl_thought_meta, 0, 0);
 

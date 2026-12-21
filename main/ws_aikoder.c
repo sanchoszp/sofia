@@ -92,9 +92,9 @@ static void ws_send_bin_safe(const uint8_t *buf, int len)
 {
     if (!s_ws || !s_ws_connected || !s_ws_tx_mux || !buf || len <= 0) return;
     if (!esp_websocket_client_is_connected(s_ws)) return;
-    if (xSemaphoreTake(s_ws_tx_mux, pdMS_TO_TICKS(5000)) == pdTRUE) {
+    if (xSemaphoreTake(s_ws_tx_mux, pdMS_TO_TICKS(60)) == pdTRUE) {
         if (s_ws_connected && esp_websocket_client_is_connected(s_ws)) {
-            esp_websocket_client_send_bin(s_ws, (const char *)buf, len, pdMS_TO_TICKS(5000));
+            esp_websocket_client_send_bin(s_ws, (const char *)buf, len, pdMS_TO_TICKS(80));
         }
         xSemaphoreGive(s_ws_tx_mux);
     }
@@ -107,7 +107,7 @@ static void send_hello_packet(void)
     cJSON *root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "type", "hello");
     cJSON_AddStringToObject(root, "device", "Sophia-P4-V3");
-    cJSON_AddStringToObject(root, "fw", "r26");
+    cJSON_AddStringToObject(root, "fw", "r27");
     cJSON_AddBoolToObject(root, "ota", true);
     cJSON_AddBoolToObject(root, "wakeword", s_wakeword_ready);
     cJSON_AddBoolToObject(root, "afe", s_afe_ready);
@@ -366,7 +366,8 @@ static void ws_mic_task(void *arg)
                 afe_cfg->wakenet_init      = true;
                 afe_cfg->wakenet_mode      = DET_MODE_90;
                 afe_cfg->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
-                afe_cfg->afe_perferred_core     = 0;
+                afe_cfg->afe_ringbuf_size       = 100;
+                afe_cfg->afe_perferred_core     = 1;
                 afe_cfg->afe_perferred_priority = 4;
 
                 const esp_afe_sr_iface_t *iface = esp_afe_handle_from_config(afe_cfg);
@@ -377,8 +378,9 @@ static void ws_mic_task(void *arg)
                         s_afe_data  = data;
                         s_afe_ready = true;
                         s_wakeword_ready = true;
+                        esp_log_level_set("AFE", ESP_LOG_ERROR);
                         ESP_LOGI(TAG, "ESP-SR Full AFE active (MR: AEC + NSNet2 + VADNet1 + WakeNet9 Sophia)");
-                        xTaskCreatePinnedToCore(afe_feed_task, "afe_feed", 8192, NULL, 5, NULL, 0);
+                        xTaskCreatePinnedToCore(afe_feed_task, "afe_feed", 8192, NULL, 3, NULL, 1);
                     }
                 }
                 afe_config_free(afe_cfg);
@@ -586,7 +588,7 @@ static void ws_supervisor_task(void *arg)
         .keep_alive_count        = 3,
         .buffer_size             = 4096,
         .task_stack              = 8192,
-        .task_prio               = 5,
+        .task_prio               = 6,
     };
 
     s_ws = esp_websocket_client_init(&ws_cfg);
@@ -608,7 +610,7 @@ esp_err_t ws_aikoder_start(void)
     if (!s_ws_tx_mux) return ESP_ERR_NO_MEM;
 
     xTaskCreatePinnedToCore(ws_supervisor_task, "ws_sup", 8192,  NULL, 4, NULL, 0);
-    xTaskCreatePinnedToCore(ws_mic_task,        "ws_mic", 16384, NULL, 5, NULL, 0);
+    xTaskCreatePinnedToCore(ws_mic_task,        "ws_mic", 16384, NULL, 4, NULL, 1);
     return ESP_OK;
 }
 
