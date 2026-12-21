@@ -9,12 +9,22 @@
 extern "C" {
 #endif
 
+#define MAX_TUYA_DEVS 4
+
+typedef struct {
+    char id[40];
+    char name[36];
+    bool is_on;
+} tuya_dev_item_t;
+
 typedef struct {
     bool wifi_connected;
     bool hub_online;
     bool ws_online;
     bool air_alert;
+    bool sky_critical;
     bool pc_music;
+    char local_ip[24];
 
     int energy;
     int stress;
@@ -30,6 +40,7 @@ typedef struct {
     char user_mood[48];
     char weather_line[64];
     char status_note[96];
+    char sky_alert_text[192];
     char last_thought[768];
     char thought_mood[24];
     char thought_time[12];
@@ -41,6 +52,24 @@ typedef struct {
     int spo2;
     int steps;
     float sleep_hours;
+
+    /* Left Tile: OnePlus Ace 2 Pro AI Server (:8770/health) Telemetry */
+    bool  ace_online;
+    int   ace_batt_pct;
+    float ace_temp_c;
+    float ace_tps;
+    int   ace_ram_avail_mb;
+    int   ace_in_flight;
+    char  ace_model[48];
+
+    /* Right Tile: Command Center (Tuya, Outage, Music, UserSide) */
+    tuya_dev_item_t tuya_devs[MAX_TUYA_DEVS];
+    int  tuya_count;
+    char power_status[96];
+    char power_next[96];
+    char music_track[96];
+    int  userside_active;
+    char userside_top[96];
 
     /* DJ WASAPI 12-band spectrum from Hub (0x04 frames) */
     uint8_t dj_beat;
@@ -69,11 +98,13 @@ void net_hub_set_emotion(const char *emotion);
 void net_hub_set_activity(const char *activity);
 void net_hub_set_skin(const char *skin);
 void net_hub_set_alert(bool active, const char *region);
+void net_hub_set_sky_critical(bool active, const char *text);
 void net_hub_set_weather(const char *weather_line);
 void net_hub_set_pc_music(bool playing);
 void net_hub_trigger_tg_flash(void);
 void net_hub_set_dj_frame(uint8_t beat, uint8_t energy, const uint8_t bands[12]);
 void net_hub_set_thought(const char *thought, const char *mood, const char *time_str);
+void net_hub_update_command_center_json(const char *json_str);
 void net_hub_trigger_live_look(void);
 void net_hub_dismiss_live_look(void);
 const lv_image_dsc_t *net_hub_get_live_look_dsc(uint32_t *out_seq);

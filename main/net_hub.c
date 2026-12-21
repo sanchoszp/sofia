@@ -2,6 +2,11 @@
 #include "sophia_config.h"
 #include "sd_storage.h"
 #include "audio_es8311.h"
+#include "anim_player.h"
+#include <ctype.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include "esp_http_server.h"
 
 #include <string.h>
 #include <stdio.h>
@@ -39,6 +44,7 @@ static char *s_resp_buf = NULL;
 static int s_skin_idx = 0;
 static volatile bool s_voice_listening = false;
 static volatile bool s_voice_active = false;
+static httpd_handle_t s_httpd = NULL;
 
 typedef struct {
     bool is_pet;
@@ -99,6 +105,192 @@ static void copy_ascii_clean(char *dst, size_t dst_sz, const char *src, const ch
     }
 }
 
+/* ============================================================================
+ * Embedded Wi-Fi MJPEG Clip Push HTTP Server (port 8080)
+ *   POST /api/anim/upload?name=<clip_stem>  (raw 352x352 Baseline MJPEG body)
+ *   GET  /api/anim/list                     (JSON list of clips on microSD)
+ * ============================================================================ */
+static void sanitize_clip_stem(const char *in, char *out, size_t out_sz)
+{
+    size_t j = 0;
+    if (in) {
+        for (size_t i = 0; in[i] && j + 1 < out_sz; i++) {
+            unsigned char c = (unsigned char)in[i];
+            if (isalnum(c) || c == '_' || c == '-') {
+                out[j++] = (char)tolower(c);
+            }
+        }
+    }
+    if (j == 0) {
+        snprintf(out, out_sz, "clip_%u", (unsigned)(esp_timer_get_time() / 1000000ULL));
+    } else {
+        out[j] = '\0';
+    }
+}
+
+static esp_err_t http_anim_upload_handler(httpd_req_t *req)
+{
+    if (!sd_storage_is_mounted()) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "microSD not mounted");
+        return ESP_FAIL;
+    }
+
+    char query[128] = "";
+    char raw_name[64] = "";
+    char stem[44] = "";
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+        httpd_query_key_value(query, "name", raw_name, sizeof(raw_name));
+    }
+    sanitize_clip_stem(raw_name, stem, sizeof(stem));
+
+    /* Ensure /sdcard/anim directory exists */
+    mkdir(SOPHIA_SD_MOUNT_POINT "/anim", 0755);
+
+    char tmp_path[128];
+    char dst_path[128];
+    snprintf(tmp_path, sizeof(tmp_path), SOPHIA_SD_MOUNT_POINT "/anim/%s.tmp", stem);
+    snprintf(dst_path, sizeof(dst_path), SOPHIA_SD_MOUNT_POINT "/anim/%s.mjpg", stem);
+
+    /* Pause anim_player so SDMMC has zero concurrent read/write contention */
+    anim_player_set_paused(true);
+    vTaskDelay(pdMS_TO_TICKS(100));
+
+    FILE *fp = fopen(tmp_path, "wb");
+    if (!fp) {
+        anim_player_set_paused(false);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to open SD file");
+        return ESP_FAIL;
+    }
+
+    const size_t chunk_sz = 16384;
+    uint8_t *buf = (uint8_t *)heap_caps_malloc(chunk_sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) {
+        fclose(fp);
+        remove(tmp_path);
+        anim_player_set_paused(false);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OOM");
+        return ESP_FAIL;
+    }
+
+    size_t remaining = (size_t)req->content_len;
+    size_t total_written = 0;
+    bool ok = (remaining > 512 && remaining <= 24u * 1024u * 1024u);
+
+    while (ok && remaining > 0) {
+        size_t to_read = (remaining > chunk_sz) ? chunk_sz : remaining;
+        int got = httpd_req_recv(req, (char *)buf, to_read);
+        if (got == HTTPD_SOCK_ERR_TIMEOUT) {
+            continue;
+        }
+        if (got <= 0) {
+            ok = false;
+            break;
+        }
+        if (fwrite(buf, 1, (size_t)got, fp) != (size_t)got) {
+            ok = false;
+            break;
+        }
+        total_written += (size_t)got;
+        remaining -= (size_t)got;
+    }
+
+    fflush(fp);
+    fclose(fp);
+    heap_caps_free(buf);
+
+    if (ok && total_written > 512) {
+        remove(dst_path);
+        if (rename(tmp_path, dst_path) != 0) {
+            remove(tmp_path);
+            anim_player_set_paused(false);
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Rename failed");
+            return ESP_FAIL;
+        }
+        anim_player_rescan();
+        anim_player_set_paused(false);
+        audio_es8311_play(SOPHIA_SFX_WAKE);
+        ESP_LOGI(TAG, "Wi-Fi MJPEG clip uploaded: %s (%u B)", dst_path, (unsigned)total_written);
+
+        char resp[192];
+        snprintf(resp, sizeof(resp),
+                 "{"ok":true,"clip":"%s.mjpg","bytes":%u,"total_clips":%d}",
+                 stem, (unsigned)total_written, anim_player_clip_count());
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_sendstr(req, resp);
+        return ESP_OK;
+    }
+
+    remove(tmp_path);
+    anim_player_set_paused(false);
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Upload incomplete or invalid size");
+    return ESP_FAIL;
+}
+
+static esp_err_t http_anim_list_handler(httpd_req_t *req)
+{
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddBoolToObject(root, "sd_ok", sd_storage_is_mounted());
+    cJSON_AddBoolToObject(root, "ppa_active", anim_player_ppa_active());
+    cJSON_AddStringToObject(root, "current", anim_player_current_clip_name());
+    cJSON *arr = cJSON_AddArrayToObject(root, "clips");
+
+    if (sd_storage_is_mounted()) {
+        DIR *dir = opendir(SOPHIA_SD_MOUNT_POINT "/anim");
+        if (dir) {
+            struct dirent *ent;
+            while ((ent = readdir(dir)) != NULL) {
+                size_t nlen = strlen(ent->d_name);
+                if (nlen > 5 && strcasecmp(ent->d_name + nlen - 5, ".mjpg") == 0) {
+                    cJSON_AddItemToArray(arr, cJSON_CreateString(ent->d_name));
+                }
+            }
+            closedir(dir);
+        }
+    }
+
+    char *out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    httpd_resp_set_type(req, "application/json");
+    if (out) {
+        httpd_resp_sendstr(req, out);
+        free(out);
+    } else {
+        httpd_resp_sendstr(req, "{"clips":[]}");
+    }
+    return ESP_OK;
+}
+
+static void start_local_http_server(void)
+{
+    if (s_httpd) return;
+    httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
+    cfg.server_port      = 8080;
+    cfg.stack_size       = 8192;
+    cfg.max_uri_handlers = 6;
+    cfg.recv_wait_timeout = 15;
+    cfg.send_wait_timeout = 10;
+
+    if (httpd_start(&s_httpd, &cfg) == ESP_OK) {
+        const httpd_uri_t u_up = {
+            .uri      = "/api/anim/upload",
+            .method   = HTTP_POST,
+            .handler  = http_anim_upload_handler,
+            .user_ctx = NULL,
+        };
+        const httpd_uri_t u_ls = {
+            .uri      = "/api/anim/list",
+            .method   = HTTP_GET,
+            .handler  = http_anim_list_handler,
+            .user_ctx = NULL,
+        };
+        httpd_register_uri_handler(s_httpd, &u_up);
+        httpd_register_uri_handler(s_httpd, &u_ls);
+        ESP_LOGI(TAG, "Local MJPEG push HTTP server listening on :8080");
+    } else {
+        ESP_LOGW(TAG, "Failed to start local HTTP server on :8080");
+    }
+}
+
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg;
@@ -117,9 +309,11 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         ESP_LOGI(TAG, "Got IP: " IPSTR, IP2STR(&ev->ip_info.ip));
         xSemaphoreTake(s_state_mux, portMAX_DELAY);
         s_state.wifi_connected = true;
+        snprintf(s_state.local_ip, sizeof(s_state.local_ip), IPSTR, IP2STR(&ev->ip_info.ip));
         snprintf(s_state.status_note, sizeof(s_state.status_note),
-                 "Wi-Fi OK (" IPSTR ")", IP2STR(&ev->ip_info.ip));
+                 "Wi-Fi OK (%s)", s_state.local_ip);
         xSemaphoreGive(s_state_mux);
+        start_local_http_server();
 
         if (!esp_sntp_enabled()) {
             setenv("TZ", SOPHIA_TZ_KYIV, 1);
@@ -171,6 +365,69 @@ static esp_err_t http_ev_handler(esp_http_client_event_t *evt)
         }
     }
     return ESP_OK;
+}
+
+static void apply_command_center_locked(const cJSON *cc)
+{
+    if (!cc || !cJSON_IsObject(cc)) return;
+
+    const cJSON *ace = cJSON_GetObjectItemCaseSensitive(cc, "ace2pro");
+    if (ace && cJSON_IsObject(ace)) {
+        const cJSON *on = cJSON_GetObjectItemCaseSensitive(ace, "online");
+        s_state.ace_online       = cJSON_IsTrue(on);
+        s_state.ace_batt_pct     = json_int(ace, "battery_pct", s_state.ace_batt_pct);
+        s_state.ace_temp_c       = json_float(ace, "temp_c", s_state.ace_temp_c);
+        s_state.ace_tps          = json_float(ace, "last_decode_tps", s_state.ace_tps);
+        s_state.ace_ram_avail_mb = json_int(ace, "avail_ram_mb", s_state.ace_ram_avail_mb);
+        s_state.ace_in_flight    = json_int(ace, "in_flight", s_state.ace_in_flight);
+        const char *mdl = json_str(ace, "model");
+        if (mdl && mdl[0]) copy_ascii_clean(s_state.ace_model, sizeof(s_state.ace_model), mdl, "Gemma 4 E4B");
+    }
+
+    const cJSON *sky = cJSON_GetObjectItemCaseSensitive(cc, "sky_critical");
+    if (sky && cJSON_IsObject(sky)) {
+        const cJSON *act = cJSON_GetObjectItemCaseSensitive(sky, "active");
+        s_state.sky_critical = cJSON_IsTrue(act);
+        const char *txt = json_str(sky, "text");
+        copy_utf8_clean(s_state.sky_alert_text, sizeof(s_state.sky_alert_text), txt, "");
+    }
+
+    const cJSON *tuya = cJSON_GetObjectItemCaseSensitive(cc, "tuya");
+    if (tuya && cJSON_IsArray(tuya)) {
+        int n = 0;
+        const cJSON *it = NULL;
+        cJSON_ArrayForEach(it, tuya) {
+            if (n >= MAX_TUYA_DEVS) break;
+            const char *id = json_str(it, "id");
+            const char *nm = json_str(it, "name");
+            const cJSON *on = cJSON_GetObjectItemCaseSensitive(it, "on");
+            if (id && id[0]) {
+                copy_ascii_clean(s_state.tuya_devs[n].id, sizeof(s_state.tuya_devs[n].id), id, "");
+                copy_utf8_clean(s_state.tuya_devs[n].name, sizeof(s_state.tuya_devs[n].name), nm, id);
+                s_state.tuya_devs[n].is_on = cJSON_IsTrue(on);
+                n++;
+            }
+        }
+        s_state.tuya_count = n;
+    }
+
+    const cJSON *pwr = cJSON_GetObjectItemCaseSensitive(cc, "power");
+    if (pwr && cJSON_IsObject(pwr)) {
+        const char *st = json_str(pwr, "status");
+        const char *nx = json_str(pwr, "next");
+        if (st) copy_utf8_clean(s_state.power_status, sizeof(s_state.power_status), st, "");
+        if (nx) copy_utf8_clean(s_state.power_next, sizeof(s_state.power_next), nx, "");
+    }
+
+    const char *mtrack = json_str(cc, "music_track");
+    if (mtrack) copy_utf8_clean(s_state.music_track, sizeof(s_state.music_track), mtrack, "");
+
+    const cJSON *us = cJSON_GetObjectItemCaseSensitive(cc, "userside");
+    if (us && cJSON_IsObject(us)) {
+        s_state.userside_active = json_int(us, "active_count", 0);
+        const char *top = json_str(us, "top_task");
+        copy_utf8_clean(s_state.userside_top, sizeof(s_state.userside_top), top, "");
+    }
 }
 
 static void poll_hub_once(void)
@@ -285,8 +542,13 @@ static void poll_hub_once(void)
         }
     }
 
+    const cJSON *cc = cJSON_GetObjectItemCaseSensitive(root, "p4_cmd_center");
+    if (cc) {
+        apply_command_center_locked(cc);
+    }
+
     const cJSON *active = alert ? cJSON_GetObjectItemCaseSensitive(alert, "active") : NULL;
-    now_alert = cJSON_IsTrue(active);
+    now_alert = cJSON_IsTrue(active) || s_state.sky_critical;
     s_state.air_alert = now_alert;
 
     if (now_alert) {
@@ -681,4 +943,38 @@ void net_hub_set_thought(const char *thought, const char *mood, const char *time
     }
     s_state.thought_ms = esp_timer_get_time() / 1000;
     xSemaphoreGive(s_state_mux);
+}
+
+void net_hub_set_sky_critical(bool active, const char *text)
+{
+    if (!s_state_mux) return;
+    bool trigger_sfx = false;
+    xSemaphoreTake(s_state_mux, portMAX_DELAY);
+    if (active && !s_state.sky_critical) trigger_sfx = true;
+    s_state.sky_critical = active;
+    if (active) s_state.air_alert = true;
+    copy_utf8_clean(s_state.sky_alert_text, sizeof(s_state.sky_alert_text), text, "");
+    xSemaphoreGive(s_state_mux);
+    if (trigger_sfx) {
+        audio_es8311_play(SOPHIA_SFX_ALERT);
+    }
+}
+
+void net_hub_update_command_center_json(const char *json_str)
+{
+    if (!s_state_mux || !json_str || !json_str[0]) return;
+    cJSON *obj = cJSON_Parse(json_str);
+    if (!obj) return;
+    bool prev_sky = false;
+    bool now_sky  = false;
+    xSemaphoreTake(s_state_mux, portMAX_DELAY);
+    prev_sky = s_state.sky_critical;
+    apply_command_center_locked(obj);
+    now_sky = s_state.sky_critical;
+    if (now_sky) s_state.air_alert = true;
+    xSemaphoreGive(s_state_mux);
+    cJSON_Delete(obj);
+    if (now_sky && !prev_sky) {
+        audio_es8311_play(SOPHIA_SFX_ALERT);
+    }
 }

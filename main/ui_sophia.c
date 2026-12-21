@@ -27,6 +27,7 @@
 
 #define NUM_EQ_BARS    12
 #define NUM_THEMES     6
+#define MAX_UI_CARDS   14
 
 typedef struct {
     const char *name;
@@ -160,19 +161,25 @@ static const sophia_theme_t k_themes[NUM_THEMES] = {
 
 typedef struct {
     lv_obj_t *scr;
-    lv_obj_t *cards[5];
-    lv_obj_t *lbl_title;
-    lv_obj_t *lbl_core_h;
-    lv_obj_t *lbl_watch_h;
-    lv_obj_t *metric_names[4];
+    lv_obj_t *tileview;
+    lv_obj_t *tile_ai;
+    lv_obj_t *tile_center;
+    lv_obj_t *tile_cmd;
+    lv_obj_t *nav_btns[3];
+    lv_obj_t *nav_lbls[3];
 
+    lv_obj_t *cards[MAX_UI_CARDS];
+    int       card_count;
+
+    /* Persistent Header */
+    lv_obj_t *lbl_title;
     lv_obj_t *lbl_clock;
     lv_obj_t *lbl_weather;
     lv_obj_t *pill_status;
     lv_obj_t *lbl_status;
     lv_obj_t *lbl_hw_badges;
 
-    /* Real Sophia Portrait / 25fps Video / Live Camera Stage */
+    /* Center Tile: PPA 448x448 Avatar + RMS EQ + Sky-Watch CRITICAL Overlay */
     lv_obj_t *portrait_frame;
     lv_obj_t *portrait_img;
     const lv_image_dsc_t *cur_portrait;
@@ -186,9 +193,17 @@ typedef struct {
     lv_color_t last_border_col;
     bool       has_border_col;
 
+    lv_obj_t *sky_banner;
+    lv_obj_t *lbl_sky_title;
+    lv_obj_t *lbl_sky_text;
+    int64_t   sky_dismiss_until_ms;
+
     lv_obj_t *lbl_routine;
+    lv_obj_t *lbl_presence;
+    lv_obj_t *lbl_core_h;
+    lv_obj_t *lbl_watch_h;
+    lv_obj_t *metric_names[4];
     lv_obj_t *thought_strip;
-    lv_obj_t *lbl_note;
     lv_obj_t *lbl_thought_main;
     lv_obj_t *thought_overlay;
     lv_obj_t *lbl_thought_meta;
@@ -206,11 +221,7 @@ typedef struct {
     lv_obj_t *bar_bored;
     lv_obj_t *val_bored;
 
-    /* Watch & presence */
-    lv_obj_t *lbl_vitals;
-    lv_obj_t *lbl_presence;
-
-    /* Touch Action Buttons */
+    /* Center Action Buttons */
     lv_obj_t *btn_talk;
     lv_obj_t *lbl_talk;
     lv_obj_t *btn_theme;
@@ -219,10 +230,33 @@ typedef struct {
     lv_obj_t *btn_cam;
     lv_obj_t *btn_lbls[5];
 
-    /* Active UI Theme (persisted in NVS) */
-    int theme_idx;
+    /* Left Tile: Ace 2 Pro AI Server Telemetry + Watch Vitals + P4 HW Diag */
+    lv_obj_t *lbl_ace_status;
+    lv_obj_t *lbl_ace_model;
+    lv_obj_t *lbl_ace_tps;
+    lv_obj_t *lbl_ace_batt;
+    lv_obj_t *bar_ace_batt;
+    lv_obj_t *lbl_ace_temp;
+    lv_obj_t *lbl_ace_temp_sub;
+    lv_obj_t *lbl_ace_ram;
+    lv_obj_t *lbl_ace_flight;
+    lv_obj_t *lbl_vitals;
+    lv_obj_t *lbl_p4_diag;
 
-    /* Animation state (25 FPS -> 40ms/frame) */
+    /* Right Tile: Command Center (Tuya, Power, Music, UserSide) */
+    lv_obj_t *tuya_btns[MAX_TUYA_DEVS];
+    lv_obj_t *tuya_lbls[MAX_TUYA_DEVS];
+    char      tuya_ids[MAX_TUYA_DEVS][40];
+    lv_obj_t *lbl_power_status;
+    lv_obj_t *lbl_power_next;
+    lv_obj_t *lbl_music_track;
+    lv_obj_t *btn_music_play;
+    lv_obj_t *lbl_music_play;
+    lv_obj_t *btn_music_next;
+    lv_obj_t *lbl_us_count;
+    lv_obj_t *lbl_us_top;
+
+    int theme_idx;
     uint32_t frame;
 } sophia_ui_t;
 
@@ -251,6 +285,21 @@ static void save_theme_idx(int idx)
     }
 }
 
+static lv_obj_t *make_card(lv_obj_t *parent, int x, int y, int w, int h)
+{
+    lv_obj_t *c = lv_obj_create(parent);
+    lv_obj_set_pos(c, x, y);
+    lv_obj_set_size(c, w, h);
+    lv_obj_set_style_bg_opa(c, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(c, 2, 0);
+    lv_obj_set_style_pad_all(c, 12, 0);
+    lv_obj_clear_flag(c, LV_OBJ_FLAG_SCROLLABLE);
+    if (s_ui.card_count < MAX_UI_CARDS) {
+        s_ui.cards[s_ui.card_count++] = c;
+    }
+    return c;
+}
+
 static void apply_ui_theme(int idx)
 {
     if (idx < 0 || idx >= NUM_THEMES) idx = 0;
@@ -268,11 +317,10 @@ static void apply_ui_theme(int idx)
     lv_color_t c_txt      = lv_color_hex(th->text);
     lv_color_t c_muted    = lv_color_hex(th->muted);
 
-    if (s_ui.scr) {
-        lv_obj_set_style_bg_color(s_ui.scr, c_bg, 0);
-    }
+    if (s_ui.scr)      lv_obj_set_style_bg_color(s_ui.scr, c_bg, 0);
+    if (s_ui.tileview) lv_obj_set_style_bg_color(s_ui.tileview, c_bg, 0);
 
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < s_ui.card_count; i++) {
         if (!s_ui.cards[i]) continue;
         lv_obj_set_style_bg_color(s_ui.cards[i], c_card, 0);
         lv_obj_set_style_border_color(s_ui.cards[i], c_edge, 0);
@@ -288,6 +336,7 @@ static void apply_ui_theme(int idx)
     if (s_ui.lbl_weather) lv_obj_set_style_text_color(s_ui.lbl_weather, c_txt, 0);
     if (s_ui.lbl_clock)   lv_obj_set_style_text_color(s_ui.lbl_clock, c_txt, 0);
     if (s_ui.lbl_vitals)  lv_obj_set_style_text_color(s_ui.lbl_vitals, c_txt, 0);
+    if (s_ui.lbl_p4_diag) lv_obj_set_style_text_color(s_ui.lbl_p4_diag, c_txt, 0);
     if (s_ui.lbl_thought_main) lv_obj_set_style_text_color(s_ui.lbl_thought_main, c_txt, 0);
     if (s_ui.val_energy)  lv_obj_set_style_text_color(s_ui.val_energy, c_txt, 0);
     if (s_ui.val_oxy)     lv_obj_set_style_text_color(s_ui.val_oxy, c_txt, 0);
@@ -295,20 +344,16 @@ static void apply_ui_theme(int idx)
     if (s_ui.val_bored)   lv_obj_set_style_text_color(s_ui.val_bored, c_txt, 0);
 
     if (s_ui.lbl_hw_badges) lv_obj_set_style_text_color(s_ui.lbl_hw_badges, c_muted, 0);
-    if (s_ui.lbl_note)      lv_obj_set_style_text_color(s_ui.lbl_note, c_muted, 0);
     if (s_ui.lbl_presence)  lv_obj_set_style_text_color(s_ui.lbl_presence, c_muted, 0);
     for (int i = 0; i < 4; i++) {
-        if (s_ui.metric_names[i]) {
-            lv_obj_set_style_text_color(s_ui.metric_names[i], c_muted, 0);
-        }
+        if (s_ui.metric_names[i]) lv_obj_set_style_text_color(s_ui.metric_names[i], c_muted, 0);
     }
 
     if (s_ui.portrait_frame) {
         lv_obj_set_style_bg_color(s_ui.portrait_frame, c_face_bg, 0);
-        s_ui.has_border_col = false; /* force border refresh */
+        s_ui.has_border_col = false;
     }
 
-    /* Progress bars */
     lv_obj_t *bars[4] = { s_ui.bar_energy, s_ui.bar_oxy, s_ui.bar_stress, s_ui.bar_bored };
     uint32_t bar_cols[4] = { th->bar_energy, th->bar_oxy, th->bar_stress, th->bar_bored };
     for (int i = 0; i < 4; i++) {
@@ -317,7 +362,6 @@ static void apply_ui_theme(int idx)
         lv_obj_set_style_bg_color(bars[i], lv_color_hex(bar_cols[i]), LV_PART_INDICATOR);
     }
 
-    /* Action buttons */
     lv_obj_t *btns[5] = { s_ui.btn_talk, s_ui.btn_theme, s_ui.btn_coffee, s_ui.btn_soothe, s_ui.btn_cam };
     lv_color_t btn_acc[5] = { c_sec, COL_GOLD, COL_AMBER, c_pri, COL_GREEN };
     int btn_rad = (th->card_radius > 14) ? 14 : (th->card_radius < 6 ? 6 : th->card_radius);
@@ -327,22 +371,17 @@ static void apply_ui_theme(int idx)
         lv_obj_set_style_bg_color(btns[i], btn_acc[i], LV_STATE_PRESSED);
         lv_obj_set_style_border_color(btns[i], btn_acc[i], 0);
         lv_obj_set_style_radius(btns[i], btn_rad, 0);
-        if (s_ui.btn_lbls[i]) {
-            lv_obj_set_style_text_color(s_ui.btn_lbls[i], c_txt, 0);
-        }
+        if (s_ui.btn_lbls[i]) lv_obj_set_style_text_color(s_ui.btn_lbls[i], c_txt, 0);
     }
-}
 
-static lv_obj_t *make_card(lv_obj_t *parent, int x, int y, int w, int h)
-{
-    lv_obj_t *c = lv_obj_create(parent);
-    lv_obj_set_pos(c, x, y);
-    lv_obj_set_size(c, w, h);
-    lv_obj_set_style_bg_opa(c, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(c, 2, 0);
-    lv_obj_set_style_pad_all(c, 14, 0);
-    lv_obj_clear_flag(c, LV_OBJ_FLAG_SCROLLABLE);
-    return c;
+    if (s_ui.btn_music_play) {
+        lv_obj_set_style_bg_color(s_ui.btn_music_play, c_btn_bg, 0);
+        lv_obj_set_style_border_color(s_ui.btn_music_play, c_sec, 0);
+    }
+    if (s_ui.btn_music_next) {
+        lv_obj_set_style_bg_color(s_ui.btn_music_next, c_btn_bg, 0);
+        lv_obj_set_style_border_color(s_ui.btn_music_next, c_pri, 0);
+    }
 }
 
 static void make_metric_cell(lv_obj_t *parent, int x, int y, const char *name,
@@ -354,8 +393,8 @@ static void make_metric_cell(lv_obj_t *parent, int x, int y, const char *name,
     lv_obj_set_pos(lbl, x, y);
 
     lv_obj_t *bar = lv_bar_create(parent);
-    lv_obj_set_pos(bar, x + 76, y + 3);
-    lv_obj_set_size(bar, 142, 11);
+    lv_obj_set_pos(bar, x + 70, y + 3);
+    lv_obj_set_size(bar, 114, 10);
     lv_bar_set_range(bar, 0, 100);
     lv_obj_set_style_radius(bar, 5, LV_PART_MAIN);
     lv_obj_set_style_radius(bar, 5, LV_PART_INDICATOR);
@@ -363,7 +402,7 @@ static void make_metric_cell(lv_obj_t *parent, int x, int y, const char *name,
     lv_obj_t *val = lv_label_create(parent);
     lv_label_set_text(val, "--%");
     lv_obj_set_style_text_font(val, &lv_font_montserrat_14, 0);
-    lv_obj_set_pos(val, x + 224, y);
+    lv_obj_set_pos(val, x + 190, y);
 
     if (out_lbl) *out_lbl = lbl;
     *out_bar = bar;
@@ -386,12 +425,47 @@ static void btn_action_cb(lv_event_t *e)
     } else if (strcmp(act, "CAM") == 0) {
         camera_ov02c10_toggle_watch();
         audio_es8311_play(SOPHIA_SFX_CAM);
+    } else if (strcmp(act, "MUSIC_PLAY") == 0) {
+        ws_aikoder_send_json("{\"type\":\"cmd_action\",\"action\":\"music_toggle\"}");
+        audio_es8311_play(SOPHIA_SFX_WAKE);
+    } else if (strcmp(act, "MUSIC_NEXT") == 0) {
+        ws_aikoder_send_json("{\"type\":\"cmd_action\",\"action\":\"music_next\"}");
+        audio_es8311_play(SOPHIA_SFX_CAM);
+    } else if (strcmp(act, "CMD_SYNC") == 0) {
+        net_hub_trigger_poll();
+        audio_es8311_play(SOPHIA_SFX_CAM);
     } else {
         if (strcmp(act, "coffee") == 0) {
             s_ui.coffee_anim_until_ms = now_ms + 15000;
         }
         net_hub_send_action(act);
     }
+}
+
+static void tuya_btn_cb(lv_event_t *e)
+{
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    if (idx < 0 || idx >= MAX_TUYA_DEVS || !s_ui.tuya_ids[idx][0]) return;
+    char payload[96];
+    snprintf(payload, sizeof(payload),
+             "{\"type\":\"cmd_action\",\"action\":\"tuya_toggle\",\"id\":\"%s\"}",
+             s_ui.tuya_ids[idx]);
+    ws_aikoder_send_json(payload);
+    audio_es8311_play(SOPHIA_SFX_WAKE);
+}
+
+static void nav_tile_cb(lv_event_t *e)
+{
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    if (!s_ui.tileview || idx < 0 || idx > 2) return;
+    lv_tileview_set_tile_by_index(s_ui.tileview, (uint32_t)idx, 0, LV_ANIM_ON);
+}
+
+static void sky_banner_tap_cb(lv_event_t *e)
+{
+    (void)e;
+    s_ui.sky_dismiss_until_ms = (esp_timer_get_time() / 1000) + 30000;
+    if (s_ui.sky_banner) lv_obj_add_flag(s_ui.sky_banner, LV_OBJ_FLAG_HIDDEN);
 }
 
 static lv_obj_t *make_action_btn(lv_obj_t *parent, int x, int y, int w, int h,
@@ -405,7 +479,7 @@ static lv_obj_t *make_action_btn(lv_obj_t *parent, int x, int y, int w, int h,
 
     lv_obj_t *lbl = lv_label_create(btn);
     lv_label_set_text(lbl, title);
-    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_14, 0);
     lv_obj_center(lbl);
     if (out_lbl) *out_lbl = lbl;
     return btn;
@@ -414,9 +488,7 @@ static lv_obj_t *make_action_btn(lv_obj_t *parent, int x, int y, int w, int h,
 static void thought_close_cb(lv_event_t *e)
 {
     (void)e;
-    if (s_ui.thought_overlay) {
-        lv_obj_add_flag(s_ui.thought_overlay, LV_OBJ_FLAG_HIDDEN);
-    }
+    if (s_ui.thought_overlay) lv_obj_add_flag(s_ui.thought_overlay, LV_OBJ_FLAG_HIDDEN);
 }
 
 static void thought_open_cb(lv_event_t *e)
@@ -484,11 +556,12 @@ static void ui_anim_cb(lv_timer_t *t)
     bool cam_on    = camera_ov02c10_is_watching();
     bool ota_on    = ota_updater_is_active();
     int  voice_lvl = audio_es8311_get_level();
+    int  mic_lvl   = audio_es8311_get_mic_level();
 
     bool look_on   = (now_ms < st.live_look_until_ms) && !cam_on && !ota_on && !speaking && !listening && !music_fun;
-    /* 1. Portrait Stage Priority: Live Camera > Live Look Showcase > 25fps Rotating MJPEG Anim > Static Fallback */
     anim_player_set_paused(cam_on || ota_on || look_on);
 
+    /* 1. Portrait Stage (448x448 PPA-scaled MJPEG or Live Cam / Live Look) */
     if (cam_on) {
         uint32_t cseq = 0;
         const lv_image_dsc_t *cam_dsc = camera_ov02c10_get_preview(&cseq);
@@ -508,7 +581,6 @@ static void ui_anim_cb(lv_timer_t *t)
             lv_obj_invalidate(s_ui.portrait_img);
         }
     } else {
-        /* Choose active 25fps MJPEG clip pool for Sophia's current state */
         const char *clip = "idle";
         if (speaking) {
             clip = "speaking";
@@ -535,7 +607,6 @@ static void ui_anim_cb(lv_timer_t *t)
                 lv_obj_invalidate(s_ui.portrait_img);
             }
         } else {
-            /* Fallback to static microSD skin or flash portrait only if /sdcard/anim/ absent */
             const char *want_skin = st.active_skin[0] ? st.active_skin : "base";
             if (strcmp(want_skin, s_ui.cur_skin_name) != 0) {
                 snprintf(s_ui.cur_skin_name, sizeof(s_ui.cur_skin_name), "%s", want_skin);
@@ -548,10 +619,10 @@ static void ui_anim_cb(lv_timer_t *t)
         }
     }
 
-    /* 2. State Neon Portrait Border (update ONLY on color change to avoid full-frame redraws) */
+    /* 2. Neon Portrait Border */
     lv_color_t accent = c_pri;
-    if (st.air_alert) {
-        accent = ((s_ui.frame / 12) % 2 == 0) ? COL_RED : COL_AMBER;
+    if (st.sky_critical || st.air_alert) {
+        accent = ((s_ui.frame / 10) % 2 == 0) ? COL_RED : COL_AMBER;
     } else if (ota_on) {
         accent = COL_CYAN;
     } else if (cam_on) {
@@ -579,38 +650,64 @@ static void ui_anim_cb(lv_timer_t *t)
         lv_obj_set_style_border_color(s_ui.portrait_frame, accent, 0);
     }
 
-    /* 4. 12-band Live Equalizer (DJ WASAPI spectrum / Sophia Voice / Mic / Ambient) */
+    /* 3. Sky-Watch CRITICAL Pulsing Red Alert Overlay */
+    if (s_ui.sky_banner) {
+        bool show_sky = (st.sky_critical || st.air_alert) && (now_ms >= s_ui.sky_dismiss_until_ms);
+        if (show_sky) {
+            lv_obj_clear_flag(s_ui.sky_banner, LV_OBJ_FLAG_HIDDEN);
+            bool pulse = ((s_ui.frame / 8) % 2 == 0);
+            lv_obj_set_style_bg_color(s_ui.sky_banner,
+                                      pulse ? lv_color_hex(0x6B0818) : lv_color_hex(0x3D050E), 0);
+            lv_obj_set_style_border_color(s_ui.sky_banner,
+                                          pulse ? COL_RED : COL_AMBER, 0);
+        } else {
+            lv_obj_add_flag(s_ui.sky_banner, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+
+    /* 4. 12-band Live RMS / DJ Equalizer directly below PPA avatar */
     for (int i = 0; i < NUM_EQ_BARS; i++) {
         int h = 6;
         lv_color_t bar_col = accent;
         if (dj_active) {
-            h = 6 + ((int)st.dj_bands[i] * 24) / 255;
+            h = 6 + ((int)st.dj_bands[i] * 22) / 255;
             bar_col = (i < 4) ? c_sec : ((i < 8) ? c_pri : COL_GREEN);
         } else if (speaking) {
-            float w = 0.45f + 0.55f * sinf((float)s_ui.frame * 0.55f + (float)i * 0.85f);
-            float scale = (voice_lvl > 5) ? ((float)voice_lvl / 100.0f) : 0.65f;
-            h = 7 + (int)(w * scale * 24.0f);
+            float w = 0.40f + 0.60f * sinf((float)s_ui.frame * 0.55f + (float)i * 0.85f);
+            float scale = (voice_lvl > 4) ? ((float)voice_lvl / 100.0f) : 0.55f;
+            h = 6 + (int)(w * scale * 22.0f);
             bar_col = c_sec;
         } else if (listening) {
-            float w = 0.5f + 0.5f * sinf((float)s_ui.frame * 0.30f + (float)i * 0.65f);
-            h = 6 + (int)(w * 16.0f);
+            float w = 0.35f + 0.65f * sinf((float)s_ui.frame * 0.42f + (float)i * 0.70f);
+            float scale = (mic_lvl > 5) ? ((float)mic_lvl / 100.0f) : 0.35f;
+            h = 6 + (int)(w * scale * 22.0f);
             bar_col = COL_GREEN;
         } else if (st.pc_music) {
             float w = 0.5f + 0.5f * sinf((float)s_ui.frame * 0.35f + (float)i * 0.75f);
-            h = 8 + (int)(w * 18.0f);
+            h = 7 + (int)(w * 16.0f);
             bar_col = (i % 2 == 0) ? c_sec : c_pri;
         } else {
             float w = 0.5f + 0.5f * sinf((float)s_ui.frame * 0.10f + (float)i * 0.55f);
             h = 5 + (int)(w * 5.0f);
         }
-        lv_obj_set_size(s_ui.eq_bars[i], 10, h);
-        lv_obj_set_y(s_ui.eq_bars[i], 382 - h / 2);
+        lv_obj_set_size(s_ui.eq_bars[i], 14, h);
+        lv_obj_set_y(s_ui.eq_bars[i], 476 - h / 2);
         lv_obj_set_style_bg_color(s_ui.eq_bars[i], bar_col, 0);
     }
 
-    /* 5. Update telemetry, TALK button, & clock every 10 frames (~400ms) */
+    /* 5. Update telemetry, tiles, nav indicators & clock every 10 frames (~330ms) */
     if ((s_ui.frame % 10) != 0) {
         return;
+    }
+
+    /* Highlight active tile pill in header */
+    lv_obj_t *act_tile = lv_tileview_get_tile_active(s_ui.tileview);
+    lv_obj_t *tiles[3] = { s_ui.tile_ai, s_ui.tile_center, s_ui.tile_cmd };
+    for (int i = 0; i < 3; i++) {
+        bool is_act = (act_tile == tiles[i]);
+        lv_obj_set_style_bg_color(s_ui.nav_btns[i], is_act ? c_pri : lv_color_hex(th->btn_bg), 0);
+        lv_obj_set_style_border_color(s_ui.nav_btns[i], is_act ? c_pri : lv_color_hex(th->card_edge), 0);
+        lv_obj_set_style_text_color(s_ui.nav_lbls[i], is_act ? lv_color_hex(th->bg) : lv_color_hex(th->muted), 0);
     }
 
     if (listening || speaking || thinking) {
@@ -640,15 +737,10 @@ static void ui_anim_cb(lv_timer_t *t)
     lv_color_t pill_col = COL_AMBER;
     if (ota_on) {
         int pct = ota_updater_get_progress();
-        if (pct < 0) {
-            snprintf(ota_pill_buf, sizeof(ota_pill_buf), "OTA ERR");
-            pill_col = COL_RED;
-        } else {
-            snprintf(ota_pill_buf, sizeof(ota_pill_buf), "OTA %d%%", pct);
-            pill_col = COL_CYAN;
-        }
+        if (pct < 0) { snprintf(ota_pill_buf, sizeof(ota_pill_buf), "OTA ERR"); pill_col = COL_RED; }
+        else { snprintf(ota_pill_buf, sizeof(ota_pill_buf), "OTA %d%%", pct); pill_col = COL_CYAN; }
         pill_txt = ota_pill_buf;
-    } else if (st.air_alert) {
+    } else if (st.sky_critical || st.air_alert) {
         pill_txt = "ALERT!";
         pill_col = COL_RED;
     } else if (cam_on) {
@@ -667,10 +759,10 @@ static void ui_anim_cb(lv_timer_t *t)
         pill_txt = "PARTY";
         pill_col = c_sec;
     } else if (st.ws_online) {
-        pill_txt = "AIKODER";
+        pill_txt = "ONLINE";
         pill_col = COL_GREEN;
     } else if (st.hub_online) {
-        pill_txt = "ONLINE";
+        pill_txt = "HUB OK";
         pill_col = COL_GREEN;
     } else if (st.wifi_connected) {
         pill_txt = "NO HUB";
@@ -680,21 +772,34 @@ static void ui_anim_cb(lv_timer_t *t)
     lv_obj_set_style_border_color(s_ui.pill_status, pill_col, 0);
     lv_obj_set_style_text_color(s_ui.lbl_status, pill_col, 0);
 
-    char hw[80];
-    snprintf(hw, sizeof(hw), "SD:%s WS:%s WW:%s CAM:%s",
-             sd_storage_is_mounted() ? (anim_player_is_active() ? "25F" : "OK") : "--",
-             st.ws_online ? "OK" : "--",
-             ws_aikoder_wakeword_ready() ? "OK" : "--",
-             camera_ov02c10_is_ready() ? (cam_on ? "LIVE" : "OK") : "--");
+    char hw[64];
+    snprintf(hw, sizeof(hw), "%s %s %s",
+             anim_player_ppa_active() ? "PPA" : (sd_storage_is_mounted() ? "SD" : "--"),
+             ws_aikoder_afe_ready() ? "AFE" : (ws_aikoder_wakeword_ready() ? "WW" : "--"),
+             camera_ov02c10_is_ready() ? (cam_on ? "CAM*" : "CAM") : "--");
     lv_label_set_text(s_ui.lbl_hw_badges, hw);
 
-    char rt[128];
-    snprintf(rt, sizeof(rt), "%s | %s",
-             music_fun ? "dancing to music" : st.routine,
-             cam_on ? "OV02C10" : th->name);
-    lv_label_set_text(s_ui.lbl_routine, rt);
+    /* Center Tile Sky-Watch text & routine */
+    if (s_ui.lbl_sky_text) {
+        lv_label_set_text(s_ui.lbl_sky_text,
+                          st.sky_alert_text[0] ? st.sky_alert_text : "Воздушная тревога! Запорожская область.");
+    }
+
     const char *ota_msg = ota_on ? ota_updater_get_status() : NULL;
     const char *cam_msg = camera_ov02c10_status_msg();
+    char rt[160];
+    if (ota_msg && ota_msg[0]) {
+        snprintf(rt, sizeof(rt), "%s", ota_msg);
+    } else if (cam_msg && cam_msg[0]) {
+        snprintf(rt, sizeof(rt), "%s", cam_msg);
+    } else {
+        snprintf(rt, sizeof(rt), "%s  |  %s  |  %s",
+                 music_fun ? "dancing" : st.routine,
+                 st.emotion,
+                 th->name);
+    }
+    lv_label_set_text(s_ui.lbl_routine, rt);
+
     if (st.thought_ms > 0 && st.thought_ms != s_ui.last_thought_ms_shown) {
         s_ui.last_thought_ms_shown = st.thought_ms;
         s_ui.thought_highlight_until_ms = now_ms + 12000;
@@ -709,15 +814,10 @@ static void ui_anim_cb(lv_timer_t *t)
             if (s_ui.lbl_thought_full) lv_label_set_text(s_ui.lbl_thought_full, st.last_thought);
         }
     }
-    const char *note_txt = (ota_msg && ota_msg[0]) ? ota_msg :
-                           ((cam_msg && cam_msg[0]) ? cam_msg :
-                           (st.status_note[0] ? st.status_note : "Tap Sophia to pet"));
-    lv_label_set_text(s_ui.lbl_note, note_txt);
     if (s_ui.thought_strip) {
         bool fresh_t = (now_ms < s_ui.thought_highlight_until_ms);
         lv_obj_set_style_border_color(s_ui.thought_strip,
                                       fresh_t ? COL_MAGENTA : lv_color_hex(th->card_edge), 0);
-        lv_obj_set_style_border_width(s_ui.thought_strip, fresh_t ? 2 : 2, 0);
     }
 
     lv_bar_set_value(s_ui.bar_energy, st.energy, LV_ANIM_ON);
@@ -725,84 +825,247 @@ static void ui_anim_cb(lv_timer_t *t)
     lv_bar_set_value(s_ui.bar_stress, st.stress, LV_ANIM_ON);
     lv_bar_set_value(s_ui.bar_bored,  st.boredom, LV_ANIM_ON);
 
-    char tmp[16];
+    char tmp[64];
     snprintf(tmp, sizeof(tmp), "%d%%", st.energy);   lv_label_set_text(s_ui.val_energy, tmp);
     snprintf(tmp, sizeof(tmp), "%d%%", st.oxytocin); lv_label_set_text(s_ui.val_oxy, tmp);
     snprintf(tmp, sizeof(tmp), "%d%%", st.stress);   lv_label_set_text(s_ui.val_stress, tmp);
     snprintf(tmp, sizeof(tmp), "%d%%", st.boredom);  lv_label_set_text(s_ui.val_bored, tmp);
 
-    char vit[128];
+    char pres[128];
+    snprintf(pres, sizeof(pres), "Sasha: %s  |  Mood: %s", st.user_location, st.user_mood);
+    lv_label_set_text(s_ui.lbl_presence, pres);
+
+    /* ---- LEFT TILE: Ace 2 Pro AI Server Telemetry ---- */
+    if (st.ace_online) {
+        lv_label_set_text(s_ui.lbl_ace_status, "ONLINE");
+        lv_obj_set_style_text_color(s_ui.lbl_ace_status, COL_GREEN, 0);
+    } else {
+        lv_label_set_text(s_ui.lbl_ace_status, "OFFLINE");
+        lv_obj_set_style_text_color(s_ui.lbl_ace_status, COL_AMBER, 0);
+    }
+    snprintf(tmp, sizeof(tmp), "Model: %s", st.ace_model[0] ? st.ace_model : "Gemma 4 E4B (:8770)");
+    lv_label_set_text(s_ui.lbl_ace_model, tmp);
+
+    snprintf(tmp, sizeof(tmp), "%.1f t/s", st.ace_tps);
+    lv_label_set_text(s_ui.lbl_ace_tps, tmp);
+
+    snprintf(tmp, sizeof(tmp), "%d%%", st.ace_batt_pct);
+    lv_label_set_text(s_ui.lbl_ace_batt, tmp);
+    lv_bar_set_value(s_ui.bar_ace_batt, st.ace_batt_pct, LV_ANIM_ON);
+
+    snprintf(tmp, sizeof(tmp), "%.1f C", st.ace_temp_c);
+    lv_label_set_text(s_ui.lbl_ace_temp, tmp);
+    lv_color_t tcol = (st.ace_temp_c >= 43.0f) ? COL_RED :
+                      ((st.ace_temp_c >= 38.0f) ? COL_AMBER : COL_GREEN);
+    lv_obj_set_style_text_color(s_ui.lbl_ace_temp, tcol, 0);
+    lv_label_set_text(s_ui.lbl_ace_temp_sub,
+                      (st.ace_temp_c >= 43.0f) ? "THROTTLE RISK" :
+                      ((st.ace_temp_c >= 38.0f) ? "WARM LOAD" : "COOL / OPTIMAL"));
+
+    snprintf(tmp, sizeof(tmp), "%d MB", st.ace_ram_avail_mb);
+    lv_label_set_text(s_ui.lbl_ace_ram, tmp);
+    snprintf(tmp, sizeof(tmp), "In-Flight Requests: %d", st.ace_in_flight);
+    lv_label_set_text(s_ui.lbl_ace_flight, tmp);
+
+    char vit[160];
     if (st.heart_rate > 0 || st.steps > 0) {
-        snprintf(vit, sizeof(vit), "HR %d bpm  |  SpO2 %d%%  |  %d steps  |  Sleep %.1fh",
+        snprintf(vit, sizeof(vit),
+                 "Heart Rate: %d bpm\nSpO2: %d%%\nSteps Today: %d\nSleep: %.1f h",
                  st.heart_rate, st.spo2, st.steps, st.sleep_hours);
     } else {
-        snprintf(vit, sizeof(vit), "Redmi Watch: waiting for vitals...");
+        snprintf(vit, sizeof(vit), "Redmi Watch: waiting for vitals sync...");
     }
     lv_label_set_text(s_ui.lbl_vitals, vit);
 
-    char pres[128];
-    snprintf(pres, sizeof(pres), "Sasha: %s   |   Emotion: %s", st.user_location, st.emotion);
-    lv_label_set_text(s_ui.lbl_presence, pres);
+    char diag[256];
+    snprintf(diag, sizeof(diag),
+             "Firmware: Sophia P4-V3 r26\n"
+             "PPA 2D Scaler: %s (448x448)\n"
+             "ESP-SR Audio: %s\n"
+             "Camera ISP: OV02C10 HW AE+AWB\n"
+             "Clips on SD: %d (%s)\n"
+             "Push URL: http://%s:8080",
+             anim_player_ppa_active() ? "ACTIVE" : "STANDBY",
+             ws_aikoder_afe_ready() ? "AFE (AEC+NS+VAD+WN9)" : "WakeNet9",
+             anim_player_clip_count(),
+             anim_player_current_clip_name()[0] ? anim_player_current_clip_name() : "none",
+             st.local_ip[0] ? st.local_ip : "no-ip");
+    lv_label_set_text(s_ui.lbl_p4_diag, diag);
+
+    /* ---- RIGHT TILE: Command Center ---- */
+    for (int i = 0; i < MAX_TUYA_DEVS; i++) {
+        if (i < st.tuya_count) {
+            snprintf(s_ui.tuya_ids[i], sizeof(s_ui.tuya_ids[i]), "%s", st.tuya_devs[i].id);
+            char btxt[64];
+            snprintf(btxt, sizeof(btxt), "%s\n[%s]",
+                     st.tuya_devs[i].name, st.tuya_devs[i].is_on ? "ON" : "OFF");
+            lv_label_set_text(s_ui.tuya_lbls[i], btxt);
+            lv_obj_clear_flag(s_ui.tuya_btns[i], LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_style_bg_color(s_ui.tuya_btns[i],
+                                      st.tuya_devs[i].is_on ? lv_color_hex(0x0E3A24) : lv_color_hex(th->btn_bg), 0);
+            lv_obj_set_style_border_color(s_ui.tuya_btns[i],
+                                          st.tuya_devs[i].is_on ? COL_GREEN : lv_color_hex(th->card_edge), 0);
+        } else {
+            s_ui.tuya_ids[i][0] = '\0';
+            if (i == 0 && st.tuya_count == 0) {
+                lv_label_set_text(s_ui.tuya_lbls[i], "Нет устройств Tuya");
+                lv_obj_clear_flag(s_ui.tuya_btns[i], LV_OBJ_FLAG_HIDDEN);
+                lv_obj_set_style_bg_color(s_ui.tuya_btns[i], lv_color_hex(th->btn_bg), 0);
+                lv_obj_set_style_border_color(s_ui.tuya_btns[i], lv_color_hex(th->card_edge), 0);
+            } else {
+                lv_obj_add_flag(s_ui.tuya_btns[i], LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+    }
+
+    lv_label_set_text(s_ui.lbl_power_status,
+                      st.power_status[0] ? st.power_status : "График ДТЭК: ожидание данных...");
+    lv_label_set_text(s_ui.lbl_power_next,
+                      st.power_next[0] ? st.power_next : "Очередь 3.1 • Космический район");
+
+    lv_label_set_text(s_ui.lbl_music_track,
+                      st.music_track[0] ? st.music_track : (st.pc_music ? "PC Audio Active" : "Музыка на паузе"));
+    lv_label_set_text(s_ui.lbl_music_play, st.pc_music ? "PAUSE" : "PLAY");
+
+    snprintf(tmp, sizeof(tmp), "%d", st.userside_active);
+    lv_label_set_text(s_ui.lbl_us_count, tmp);
+    lv_obj_set_style_text_color(s_ui.lbl_us_count, st.userside_active > 0 ? COL_AMBER : COL_GREEN, 0);
+    lv_label_set_text(s_ui.lbl_us_top,
+                      st.userside_top[0] ? st.userside_top : "Нет активных заявок UserSide");
 }
 
-void ui_sophia_init(lv_display_t *disp)
+static void build_left_ai_tile(lv_obj_t *parent)
 {
-    memset(&s_ui, 0, sizeof(s_ui));
+    /* Top Ace 2 Pro Status Banner (992 x 58) */
+    lv_obj_t *hdr = make_card(parent, 16, 4, 992, 58);
+    lv_obj_set_style_pad_all(hdr, 10, 0);
 
-    lv_obj_t *scr = lv_display_get_screen_active(disp);
-    s_ui.scr = scr;
-    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
-    lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *lbl = lv_label_create(hdr);
+    lv_label_set_text(lbl, "ONEPLUS ACE 2 PRO  //  AI SERVER (:8770)");
+    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(lbl, COL_CYAN, 0);
+    lv_obj_set_pos(lbl, 6, 6);
 
-    /* Slim Top Header Bar (992 x 50) */
-    lv_obj_t *hdr = make_card(scr, 16, 8, 992, 50);
-    s_ui.cards[0] = hdr;
-    lv_obj_set_style_pad_all(hdr, 0, 0);
+    s_ui.lbl_ace_status = lv_label_create(hdr);
+    lv_label_set_text(s_ui.lbl_ace_status, "WAITING");
+    lv_obj_set_style_text_font(s_ui.lbl_ace_status, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(s_ui.lbl_ace_status, COL_AMBER, 0);
+    lv_obj_set_pos(s_ui.lbl_ace_status, 520, 6);
 
-    s_ui.lbl_title = lv_label_create(hdr);
-    lv_label_set_text(s_ui.lbl_title, "SOPHIA // P4-V3");
-    lv_obj_set_style_text_font(s_ui.lbl_title, &lv_font_montserrat_20, 0);
-    lv_obj_set_pos(s_ui.lbl_title, 16, 13);
+    s_ui.lbl_ace_model = lv_label_create(hdr);
+    lv_label_set_text(s_ui.lbl_ace_model, "Model: Gemma 4 E4B");
+    lv_obj_set_style_text_font(s_ui.lbl_ace_model, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(s_ui.lbl_ace_model, lv_color_hex(0xECF4FF), 0);
+    lv_obj_set_pos(s_ui.lbl_ace_model, 660, 8);
 
-    s_ui.pill_status = lv_obj_create(hdr);
-    lv_obj_set_pos(s_ui.pill_status, 222, 9);
-    lv_obj_set_size(s_ui.pill_status, 104, 30);
-    lv_obj_set_style_border_color(s_ui.pill_status, COL_AMBER, 0);
-    lv_obj_set_style_border_width(s_ui.pill_status, 2, 0);
-    lv_obj_set_style_radius(s_ui.pill_status, 15, 0);
-    lv_obj_clear_flag(s_ui.pill_status, LV_OBJ_FLAG_SCROLLABLE);
+    /* 4 KPI Cards (each 236 x 146, gap 16) */
+    lv_obj_t *k1 = make_card(parent, 16, 72, 236, 146);
+    lv_obj_t *k1h = lv_label_create(k1);
+    lv_label_set_text(k1h, "DECODE SPEED");
+    lv_obj_set_style_text_font(k1h, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(k1h, COL_CYAN, 0);
+    lv_obj_set_pos(k1h, 0, 0);
+    s_ui.lbl_ace_tps = lv_label_create(k1);
+    lv_label_set_text(s_ui.lbl_ace_tps, "--.- t/s");
+    lv_obj_set_style_text_font(s_ui.lbl_ace_tps, &lv_font_montserrat_36, 0);
+    lv_obj_set_style_text_color(s_ui.lbl_ace_tps, COL_GREEN, 0);
+    lv_obj_set_pos(s_ui.lbl_ace_tps, 0, 34);
+    lv_obj_t *k1s = lv_label_create(k1);
+    lv_label_set_text(k1s, "Adreno 740 / LiteRT");
+    lv_obj_set_style_text_font(k1s, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(k1s, lv_color_hex(0x7B8FB2), 0);
+    lv_obj_set_pos(k1s, 0, 96);
 
-    s_ui.lbl_status = lv_label_create(s_ui.pill_status);
-    lv_label_set_text(s_ui.lbl_status, "BOOT");
-    lv_obj_set_style_text_font(s_ui.lbl_status, &lv_font_montserrat_14, 0);
-    lv_obj_center(s_ui.lbl_status);
+    lv_obj_t *k2 = make_card(parent, 268, 72, 236, 146);
+    lv_obj_t *k2h = lv_label_create(k2);
+    lv_label_set_text(k2h, "BATTERY");
+    lv_obj_set_style_text_font(k2h, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(k2h, COL_CYAN, 0);
+    lv_obj_set_pos(k2h, 0, 0);
+    s_ui.lbl_ace_batt = lv_label_create(k2);
+    lv_label_set_text(s_ui.lbl_ace_batt, "--%");
+    lv_obj_set_style_text_font(s_ui.lbl_ace_batt, &lv_font_montserrat_36, 0);
+    lv_obj_set_style_text_color(s_ui.lbl_ace_batt, lv_color_hex(0xECF4FF), 0);
+    lv_obj_set_pos(s_ui.lbl_ace_batt, 0, 34);
+    s_ui.bar_ace_batt = lv_bar_create(k2);
+    lv_obj_set_pos(s_ui.bar_ace_batt, 0, 96);
+    lv_obj_set_size(s_ui.bar_ace_batt, 206, 14);
+    lv_bar_set_range(s_ui.bar_ace_batt, 0, 100);
+    lv_obj_set_style_bg_color(s_ui.bar_ace_batt, lv_color_hex(0x090F1E), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_ui.bar_ace_batt, COL_GREEN, LV_PART_INDICATOR);
 
-    s_ui.lbl_weather = lv_label_create(hdr);
-    lv_label_set_text(s_ui.lbl_weather, "-- C | Zaporizhzhia");
-    lv_obj_set_style_text_font(s_ui.lbl_weather, &lv_font_montserrat_16, 0);
-    lv_obj_set_pos(s_ui.lbl_weather, 340, 15);
+    lv_obj_t *k3 = make_card(parent, 520, 72, 236, 146);
+    lv_obj_t *k3h = lv_label_create(k3);
+    lv_label_set_text(k3h, "THERMAL");
+    lv_obj_set_style_text_font(k3h, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(k3h, COL_CYAN, 0);
+    lv_obj_set_pos(k3h, 0, 0);
+    s_ui.lbl_ace_temp = lv_label_create(k3);
+    lv_label_set_text(s_ui.lbl_ace_temp, "--.- C");
+    lv_obj_set_style_text_font(s_ui.lbl_ace_temp, &lv_font_montserrat_36, 0);
+    lv_obj_set_style_text_color(s_ui.lbl_ace_temp, COL_GREEN, 0);
+    lv_obj_set_pos(s_ui.lbl_ace_temp, 0, 34);
+    s_ui.lbl_ace_temp_sub = lv_label_create(k3);
+    lv_label_set_text(s_ui.lbl_ace_temp_sub, "MONITORING");
+    lv_obj_set_style_text_font(s_ui.lbl_ace_temp_sub, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(s_ui.lbl_ace_temp_sub, lv_color_hex(0x7B8FB2), 0);
+    lv_obj_set_pos(s_ui.lbl_ace_temp_sub, 0, 96);
 
-    s_ui.lbl_hw_badges = lv_label_create(hdr);
-    lv_label_set_text(s_ui.lbl_hw_badges, "SD:-- WS:-- WW:-- CAM:--");
-    lv_obj_set_style_text_font(s_ui.lbl_hw_badges, &lv_font_montserrat_14, 0);
-    lv_obj_set_pos(s_ui.lbl_hw_badges, 578, 16);
+    lv_obj_t *k4 = make_card(parent, 772, 72, 236, 146);
+    lv_obj_t *k4h = lv_label_create(k4);
+    lv_label_set_text(k4h, "FREE RAM & QUEUE");
+    lv_obj_set_style_text_font(k4h, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(k4h, COL_CYAN, 0);
+    lv_obj_set_pos(k4h, 0, 0);
+    s_ui.lbl_ace_ram = lv_label_create(k4);
+    lv_label_set_text(s_ui.lbl_ace_ram, "---- MB");
+    lv_obj_set_style_text_font(s_ui.lbl_ace_ram, &lv_font_montserrat_36, 0);
+    lv_obj_set_style_text_color(s_ui.lbl_ace_ram, lv_color_hex(0xECF4FF), 0);
+    lv_obj_set_pos(s_ui.lbl_ace_ram, 0, 34);
+    s_ui.lbl_ace_flight = lv_label_create(k4);
+    lv_label_set_text(s_ui.lbl_ace_flight, "In-Flight Requests: 0");
+    lv_obj_set_style_text_font(s_ui.lbl_ace_flight, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(s_ui.lbl_ace_flight, lv_color_hex(0x7B8FB2), 0);
+    lv_obj_set_pos(s_ui.lbl_ace_flight, 0, 96);
 
-    s_ui.lbl_clock = lv_label_create(hdr);
-    lv_label_set_text(s_ui.lbl_clock, "--:--");
-    lv_obj_set_style_text_font(s_ui.lbl_clock, &lv_font_montserrat_36, 0);
-    lv_obj_set_pos(s_ui.lbl_clock, 868, 5);
+    /* Bottom Left: Redmi Watch Vitals (488 x 300) */
+    lv_obj_t *wc = make_card(parent, 16, 228, 488, 300);
+    lv_obj_t *wh = lv_label_create(wc);
+    lv_label_set_text(wh, "REDMI WATCH VITALS");
+    lv_obj_set_style_text_font(wh, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(wh, COL_MAGENTA, 0);
+    lv_obj_set_pos(wh, 0, 0);
 
-    /* Left Panel: Real Sophia 25fps Animation & Live Camera Stage (396 x 520) — video 352x352 UNTOUCHED! */
-    lv_obj_t *left = make_card(scr, 16, 68, 396, 520);
-    s_ui.cards[1] = left;
-    lv_obj_set_style_pad_all(left, 12, 0);
+    s_ui.lbl_vitals = lv_label_create(wc);
+    lv_label_set_text(s_ui.lbl_vitals, "Waiting for vitals sync...");
+    lv_obj_set_style_text_font(s_ui.lbl_vitals, &lv_font_montserrat_20, 0);
+    lv_obj_set_pos(s_ui.lbl_vitals, 0, 40);
+
+    /* Bottom Right: ESP32-P4 Hardware Diagnostics (488 x 300) */
+    lv_obj_t *dc = make_card(parent, 520, 228, 488, 300);
+    lv_obj_t *dh = lv_label_create(dc);
+    lv_label_set_text(dh, "ESP32-P4 HARDWARE SUBSYSTEMS");
+    lv_obj_set_style_text_font(dh, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(dh, COL_CYAN, 0);
+    lv_obj_set_pos(dh, 0, 0);
+
+    s_ui.lbl_p4_diag = lv_label_create(dc);
+    lv_label_set_text(s_ui.lbl_p4_diag, "Initializing diagnostics...");
+    lv_obj_set_style_text_font(s_ui.lbl_p4_diag, &lv_font_montserrat_16, 0);
+    lv_obj_set_pos(s_ui.lbl_p4_diag, 0, 36);
+}
+
+static void build_center_sophia_tile(lv_obj_t *parent)
+{
+    /* Left Stage: 448x448 HW-PPA Avatar + 12-band RMS Equalizer (476 x 526) */
+    lv_obj_t *left = make_card(parent, 16, 4, 476, 526);
+    lv_obj_set_style_pad_all(left, 8, 0);
     lv_obj_add_event_cb(left, face_tap_cb, LV_EVENT_CLICKED, NULL);
 
-    /* Direct-blit portrait container (360 x 360 = 4px border around exact 352 x 352 video,
-     * radius=0 & clip_corner=false so LVGL does a zero-mask raw RGB565 blit at full 25 fps!) */
+    /* Zero-mask direct RGB565 blit container (456 x 456 = 4px border around exact 448x448 PPA frame) */
     s_ui.portrait_frame = lv_obj_create(left);
-    lv_obj_set_size(s_ui.portrait_frame, 360, 360);
-    lv_obj_set_pos(s_ui.portrait_frame, 6, 2);
+    lv_obj_set_size(s_ui.portrait_frame, 456, 456);
+    lv_obj_set_pos(s_ui.portrait_frame, 0, 0);
     lv_obj_set_style_radius(s_ui.portrait_frame, 0, 0);
     lv_obj_set_style_clip_corner(s_ui.portrait_frame, false, 0);
     lv_obj_set_style_border_width(s_ui.portrait_frame, 4, 0);
@@ -821,11 +1084,11 @@ void ui_sophia_init(lv_display_t *disp)
     lv_obj_center(s_ui.portrait_img);
     lv_obj_clear_flag(s_ui.portrait_img, LV_OBJ_FLAG_CLICKABLE);
 
-    /* 12-bar Neon Voice & DJ Equalizer Wave under portrait */
+    /* 12-bar RMS / DJ Audio Equalizer directly below portrait */
     for (int i = 0; i < NUM_EQ_BARS; i++) {
         lv_obj_t *b = lv_obj_create(left);
-        lv_obj_set_size(b, 10, 8);
-        lv_obj_set_pos(b, 76 + i * 18, 382);
+        lv_obj_set_size(b, 14, 8);
+        lv_obj_set_pos(b, 62 + i * 28, 476);
         lv_obj_set_style_radius(b, 5, 0);
         lv_obj_set_style_bg_color(b, COL_CYAN, 0);
         lv_obj_set_style_border_width(b, 0, 0);
@@ -834,45 +1097,33 @@ void ui_sophia_init(lv_display_t *disp)
     }
 
     s_ui.lbl_routine = lv_label_create(left);
-    lv_label_set_text(s_ui.lbl_routine, "standby | CYBER");
-    lv_obj_set_style_text_font(s_ui.lbl_routine, &lv_font_montserrat_16, 0);
-    lv_obj_set_pos(s_ui.lbl_routine, 8, 406);
+    lv_label_set_text(s_ui.lbl_routine, "standby | neutral | CYBER");
+    lv_obj_set_style_text_font(s_ui.lbl_routine, &sophia_font_ru16, 0);
+    lv_obj_set_width(s_ui.lbl_routine, 456);
+    lv_label_set_long_mode(s_ui.lbl_routine, LV_LABEL_LONG_DOT);
+    lv_obj_set_pos(s_ui.lbl_routine, 2, 492);
 
-    s_ui.lbl_presence = lv_label_create(left);
-    lv_label_set_text(s_ui.lbl_presence, "Sasha: home | Emotion: neutral");
-    lv_obj_set_style_text_font(s_ui.lbl_presence, &lv_font_montserrat_14, 0);
-    lv_obj_set_pos(s_ui.lbl_presence, 8, 434);
-
-    s_ui.lbl_note = lv_label_create(left);
-    lv_label_set_text(s_ui.lbl_note, "Tap Sophia to pet");
-    lv_obj_set_style_text_font(s_ui.lbl_note, &sophia_font_ru16, 0);
-    lv_obj_set_width(s_ui.lbl_note, 356);
-    lv_label_set_long_mode(s_ui.lbl_note, LV_LABEL_LONG_WRAP);
-    lv_obj_set_pos(s_ui.lbl_note, 8, 456);
-
-    /* Right Top Card: Compact Living Core 2x2 + Watch Vitals (582 x 136) */
-    lv_obj_t *core = make_card(scr, 426, 68, 582, 136);
-    s_ui.cards[2] = core;
+    /* Right Top Card: Compact Living Core 2x2 (504 x 114) */
+    lv_obj_t *core = make_card(parent, 504, 4, 504, 114);
     lv_obj_set_style_pad_all(core, 10, 0);
 
     s_ui.lbl_core_h = lv_label_create(core);
     lv_label_set_text(s_ui.lbl_core_h, "LIVING CORE");
     lv_obj_set_style_text_font(s_ui.lbl_core_h, &lv_font_montserrat_14, 0);
-    lv_obj_set_pos(s_ui.lbl_core_h, 2, 0);
+    lv_obj_set_pos(s_ui.lbl_core_h, 0, 0);
 
-    make_metric_cell(core,   2, 24, "Energy",   &s_ui.metric_names[0], &s_ui.bar_energy, &s_ui.val_energy);
-    make_metric_cell(core, 286, 24, "Oxytocin", &s_ui.metric_names[1], &s_ui.bar_oxy,    &s_ui.val_oxy);
-    make_metric_cell(core,   2, 54, "Stress",   &s_ui.metric_names[2], &s_ui.bar_stress, &s_ui.val_stress);
-    make_metric_cell(core, 286, 54, "Boredom",  &s_ui.metric_names[3], &s_ui.bar_bored,  &s_ui.val_bored);
+    s_ui.lbl_presence = lv_label_create(core);
+    lv_label_set_text(s_ui.lbl_presence, "Sasha: home | Mood: calm");
+    lv_obj_set_style_text_font(s_ui.lbl_presence, &lv_font_montserrat_14, 0);
+    lv_obj_set_pos(s_ui.lbl_presence, 130, 0);
 
-    s_ui.lbl_vitals = lv_label_create(core);
-    lv_label_set_text(s_ui.lbl_vitals, "Redmi Watch: waiting for vitals...");
-    lv_obj_set_style_text_font(s_ui.lbl_vitals, &lv_font_montserrat_14, 0);
-    lv_obj_set_pos(s_ui.lbl_vitals, 2, 88);
+    make_metric_cell(core,   0, 26, "Energy", &s_ui.metric_names[0], &s_ui.bar_energy, &s_ui.val_energy);
+    make_metric_cell(core, 242, 26, "Oxy",    &s_ui.metric_names[1], &s_ui.bar_oxy,    &s_ui.val_oxy);
+    make_metric_cell(core,   0, 58, "Stress", &s_ui.metric_names[2], &s_ui.bar_stress, &s_ui.val_stress);
+    make_metric_cell(core, 242, 58, "Bored",  &s_ui.metric_names[3], &s_ui.bar_bored,  &s_ui.val_bored);
 
-    /* Right Middle Card: Dedicated Spacious SOPHIA'S MIND Thought Panel (582 x 290, wrapped, NO marquee!) */
-    lv_obj_t *mind_card = make_card(scr, 426, 214, 582, 290);
-    s_ui.cards[3] = mind_card;
+    /* Right Middle Card: SOPHIA'S MIND Thought Panel (504 x 322) */
+    lv_obj_t *mind_card = make_card(parent, 504, 126, 504, 322);
     s_ui.thought_strip = mind_card;
     lv_obj_set_style_pad_all(mind_card, 12, 0);
     lv_obj_add_flag(mind_card, LV_OBJ_FLAG_CLICKABLE);
@@ -881,11 +1132,11 @@ void ui_sophia_init(lv_display_t *disp)
     s_ui.lbl_watch_h = lv_label_create(mind_card);
     lv_label_set_text(s_ui.lbl_watch_h, "SOPHIA'S MIND");
     lv_obj_set_style_text_font(s_ui.lbl_watch_h, &lv_font_montserrat_16, 0);
-    lv_obj_set_pos(s_ui.lbl_watch_h, 2, 0);
+    lv_obj_set_pos(s_ui.lbl_watch_h, 0, 0);
 
     lv_obj_t *mind_scroll = lv_obj_create(mind_card);
     lv_obj_set_pos(mind_scroll, 0, 26);
-    lv_obj_set_size(mind_scroll, 554, 236);
+    lv_obj_set_size(mind_scroll, 476, 268);
     lv_obj_set_style_bg_opa(mind_scroll, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(mind_scroll, 0, 0);
     lv_obj_set_style_pad_all(mind_scroll, 2, 0);
@@ -896,23 +1147,239 @@ void ui_sophia_init(lv_display_t *disp)
     s_ui.lbl_thought_main = lv_label_create(mind_scroll);
     lv_label_set_text(s_ui.lbl_thought_main, "Ожидаю поток мыслей Софии...");
     lv_obj_set_style_text_font(s_ui.lbl_thought_main, &sophia_font_ru16, 0);
-    lv_obj_set_width(s_ui.lbl_thought_main, 542);
+    lv_obj_set_width(s_ui.lbl_thought_main, 464);
     lv_label_set_long_mode(s_ui.lbl_thought_main, LV_LABEL_LONG_WRAP);
     lv_obj_set_pos(s_ui.lbl_thought_main, 0, 0);
 
-    /* Right Bottom Card: Compact 5 Touch Action Buttons (582 x 74) */
-    lv_obj_t *acts = make_card(scr, 426, 514, 582, 74);
-    s_ui.cards[4] = acts;
+    /* Right Bottom Card: 5 Touch Action Buttons (504 x 74) */
+    lv_obj_t *acts = make_card(parent, 504, 456, 504, 74);
     lv_obj_set_style_pad_all(acts, 10, 0);
-    s_ui.btn_talk   = make_action_btn(acts,   0, 0, 114, 50, "TALK",   "TALK",   &s_ui.lbl_talk);
-    s_ui.btn_theme  = make_action_btn(acts, 122, 0, 100, 50, "THEME",  "THEME",  &s_ui.btn_lbls[1]);
-    s_ui.btn_coffee = make_action_btn(acts, 230, 0, 108, 50, "COFFEE", "coffee", &s_ui.btn_lbls[2]);
-    s_ui.btn_soothe = make_action_btn(acts, 346, 0, 108, 50, "SOOTHE", "soothe", &s_ui.btn_lbls[3]);
-    s_ui.btn_cam    = make_action_btn(acts, 462, 0,  94, 50, "CAM",    "CAM",    &s_ui.btn_lbls[4]);
+    s_ui.btn_talk   = make_action_btn(acts,   0, 0, 94, 50, "TALK",   "TALK",   &s_ui.lbl_talk);
+    s_ui.btn_theme  = make_action_btn(acts, 100, 0, 88, 50, "THEME",  "THEME",  &s_ui.btn_lbls[1]);
+    s_ui.btn_coffee = make_action_btn(acts, 194, 0, 94, 50, "COFFEE", "coffee", &s_ui.btn_lbls[2]);
+    s_ui.btn_soothe = make_action_btn(acts, 294, 0, 94, 50, "SOOTHE", "soothe", &s_ui.btn_lbls[3]);
+    s_ui.btn_cam    = make_action_btn(acts, 394, 0, 86, 50, "CAM",    "CAM",    &s_ui.btn_lbls[4]);
     s_ui.btn_lbls[0] = s_ui.lbl_talk;
 
-    /* Load saved UI theme from NVS and apply immediately */
-    /* Thought Bubble Modal Overlay (tap thought strip to inspect full Russian thought) */
+    /* Pulsing Red Sky-Watch CRITICAL Alert Overlay Banner */
+    s_ui.sky_banner = lv_obj_create(parent);
+    lv_obj_set_pos(s_ui.sky_banner, 16, 6);
+    lv_obj_set_size(s_ui.sky_banner, 992, 82);
+    lv_obj_set_style_bg_color(s_ui.sky_banner, lv_color_hex(0x6B0818), 0);
+    lv_obj_set_style_bg_opa(s_ui.sky_banner, LV_OPA_90, 0);
+    lv_obj_set_style_border_color(s_ui.sky_banner, COL_RED, 0);
+    lv_obj_set_style_border_width(s_ui.sky_banner, 3, 0);
+    lv_obj_set_style_radius(s_ui.sky_banner, 14, 0);
+    lv_obj_set_style_pad_all(s_ui.sky_banner, 10, 0);
+    lv_obj_clear_flag(s_ui.sky_banner, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(s_ui.sky_banner, sky_banner_tap_cb, LV_EVENT_CLICKED, NULL);
+
+    s_ui.lbl_sky_title = lv_label_create(s_ui.sky_banner);
+    lv_label_set_text(s_ui.lbl_sky_title, "SKY-WATCH CRITICAL ALERT  (tap to hide 30s)");
+    lv_obj_set_style_text_font(s_ui.lbl_sky_title, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(s_ui.lbl_sky_title, COL_GOLD, 0);
+    lv_obj_set_pos(s_ui.lbl_sky_title, 4, 0);
+
+    s_ui.lbl_sky_text = lv_label_create(s_ui.sky_banner);
+    lv_label_set_text(s_ui.lbl_sky_text, "");
+    lv_obj_set_style_text_font(s_ui.lbl_sky_text, &sophia_font_ru16, 0);
+    lv_obj_set_style_text_color(s_ui.lbl_sky_text, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_width(s_ui.lbl_sky_text, 960);
+    lv_label_set_long_mode(s_ui.lbl_sky_text, LV_LABEL_LONG_DOT);
+    lv_obj_set_pos(s_ui.lbl_sky_text, 4, 28);
+    lv_obj_add_flag(s_ui.sky_banner, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void build_right_cmd_tile(lv_obj_t *parent)
+{
+    /* Top Left: Tuya Smart Home 2x2 Controls (488 x 256) */
+    lv_obj_t *tc = make_card(parent, 16, 4, 488, 256);
+    lv_obj_t *th = lv_label_create(tc);
+    lv_label_set_text(th, "TUYA SMART HOME");
+    lv_obj_set_style_text_font(th, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(th, COL_CYAN, 0);
+    lv_obj_set_pos(th, 0, 0);
+
+    for (int i = 0; i < MAX_TUYA_DEVS; i++) {
+        int col = i % 2;
+        int row = i / 2;
+        lv_obj_t *btn = lv_button_create(tc);
+        lv_obj_set_pos(btn, col * 234, 34 + row * 98);
+        lv_obj_set_size(btn, 224, 86);
+        lv_obj_set_style_border_width(btn, 2, 0);
+        lv_obj_set_style_radius(btn, 12, 0);
+        lv_obj_add_event_cb(btn, tuya_btn_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+
+        lv_obj_t *lbl = lv_label_create(btn);
+        lv_label_set_text(lbl, i == 0 ? "Ожидание Tuya..." : "");
+        lv_obj_set_style_text_font(lbl, &sophia_font_ru16, 0);
+        lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_width(lbl, 204);
+        lv_obj_center(lbl);
+
+        s_ui.tuya_btns[i] = btn;
+        s_ui.tuya_lbls[i] = lbl;
+        if (i > 0) lv_obj_add_flag(btn, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    /* Top Right: Power Outage Schedule (488 x 256) */
+    lv_obj_t *pc = make_card(parent, 520, 4, 488, 256);
+    lv_obj_t *ph = lv_label_create(pc);
+    lv_label_set_text(ph, "POWER SCHEDULE // ZOE / DTEK");
+    lv_obj_set_style_text_font(ph, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(ph, COL_GOLD, 0);
+    lv_obj_set_pos(ph, 0, 0);
+
+    s_ui.lbl_power_status = lv_label_create(pc);
+    lv_label_set_text(s_ui.lbl_power_status, "Загрузка графика света...");
+    lv_obj_set_style_text_font(s_ui.lbl_power_status, &sophia_font_ru16, 0);
+    lv_obj_set_style_text_color(s_ui.lbl_power_status, lv_color_hex(0xECF4FF), 0);
+    lv_obj_set_width(s_ui.lbl_power_status, 456);
+    lv_label_set_long_mode(s_ui.lbl_power_status, LV_LABEL_LONG_WRAP);
+    lv_obj_set_pos(s_ui.lbl_power_status, 0, 38);
+
+    s_ui.lbl_power_next = lv_label_create(pc);
+    lv_label_set_text(s_ui.lbl_power_next, "");
+    lv_obj_set_style_text_font(s_ui.lbl_power_next, &sophia_font_ru16, 0);
+    lv_obj_set_style_text_color(s_ui.lbl_power_next, COL_AMBER, 0);
+    lv_obj_set_width(s_ui.lbl_power_next, 456);
+    lv_label_set_long_mode(s_ui.lbl_power_next, LV_LABEL_LONG_WRAP);
+    lv_obj_set_pos(s_ui.lbl_power_next, 0, 126);
+
+    /* Bottom Left: PC Music & DJ Controls (488 x 256) */
+    lv_obj_t *mc = make_card(parent, 16, 272, 488, 256);
+    lv_obj_t *mh = lv_label_create(mc);
+    lv_label_set_text(mh, "PC MUSIC & DJ CONTROL");
+    lv_obj_set_style_text_font(mh, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(mh, COL_MAGENTA, 0);
+    lv_obj_set_pos(mh, 0, 0);
+
+    s_ui.lbl_music_track = lv_label_create(mc);
+    lv_label_set_text(s_ui.lbl_music_track, "Музыка на паузе");
+    lv_obj_set_style_text_font(s_ui.lbl_music_track, &sophia_font_ru16, 0);
+    lv_obj_set_style_text_color(s_ui.lbl_music_track, lv_color_hex(0xECF4FF), 0);
+    lv_obj_set_width(s_ui.lbl_music_track, 456);
+    lv_label_set_long_mode(s_ui.lbl_music_track, LV_LABEL_LONG_WRAP);
+    lv_obj_set_pos(s_ui.lbl_music_track, 0, 38);
+
+    s_ui.btn_music_play = make_action_btn(mc, 0, 152, 220, 68, "PLAY", "MUSIC_PLAY", &s_ui.lbl_music_play);
+    s_ui.btn_music_next = make_action_btn(mc, 236, 152, 220, 68, "NEXT >>", "MUSIC_NEXT", NULL);
+
+    /* Bottom Right: UserSide ISP Active Task Counter (488 x 256) */
+    lv_obj_t *uc = make_card(parent, 520, 272, 488, 256);
+    lv_obj_t *uh = lv_label_create(uc);
+    lv_label_set_text(uh, "USERSIDE // ACTIVE TASKS");
+    lv_obj_set_style_text_font(uh, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(uh, COL_GREEN, 0);
+    lv_obj_set_pos(uh, 0, 0);
+
+    s_ui.lbl_us_count = lv_label_create(uc);
+    lv_label_set_text(s_ui.lbl_us_count, "0");
+    lv_obj_set_style_text_font(s_ui.lbl_us_count, &lv_font_montserrat_36, 0);
+    lv_obj_set_style_text_color(s_ui.lbl_us_count, COL_GREEN, 0);
+    lv_obj_set_pos(s_ui.lbl_us_count, 0, 34);
+
+    lv_obj_t *us_lbl = lv_label_create(uc);
+    lv_label_set_text(us_lbl, "open tasks");
+    lv_obj_set_style_text_font(us_lbl, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(us_lbl, lv_color_hex(0x7B8FB2), 0);
+    lv_obj_set_pos(us_lbl, 68, 48);
+
+    s_ui.lbl_us_top = lv_label_create(uc);
+    lv_label_set_text(s_ui.lbl_us_top, "Нет активных заявок UserSide");
+    lv_obj_set_style_text_font(s_ui.lbl_us_top, &sophia_font_ru16, 0);
+    lv_obj_set_style_text_color(s_ui.lbl_us_top, lv_color_hex(0xECF4FF), 0);
+    lv_obj_set_width(s_ui.lbl_us_top, 456);
+    lv_label_set_long_mode(s_ui.lbl_us_top, LV_LABEL_LONG_WRAP);
+    lv_obj_set_pos(s_ui.lbl_us_top, 0, 96);
+
+    make_action_btn(uc, 316, 174, 140, 48, "SYNC", "CMD_SYNC", NULL);
+}
+
+void ui_sophia_init(lv_display_t *disp)
+{
+    memset(&s_ui, 0, sizeof(s_ui));
+
+    lv_obj_t *scr = lv_display_get_screen_active(disp);
+    s_ui.scr = scr;
+    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
+
+    /* Persistent Slim Top Header Bar (992 x 48) */
+    lv_obj_t *hdr = make_card(scr, 16, 6, 992, 48);
+    lv_obj_set_style_pad_all(hdr, 0, 0);
+
+    s_ui.lbl_title = lv_label_create(hdr);
+    lv_label_set_text(s_ui.lbl_title, "SOPHIA // P4");
+    lv_obj_set_style_text_font(s_ui.lbl_title, &lv_font_montserrat_20, 0);
+    lv_obj_set_pos(s_ui.lbl_title, 14, 12);
+
+    s_ui.pill_status = lv_obj_create(hdr);
+    lv_obj_set_pos(s_ui.pill_status, 174, 8);
+    lv_obj_set_size(s_ui.pill_status, 96, 30);
+    lv_obj_set_style_border_color(s_ui.pill_status, COL_AMBER, 0);
+    lv_obj_set_style_border_width(s_ui.pill_status, 2, 0);
+    lv_obj_set_style_radius(s_ui.pill_status, 15, 0);
+    lv_obj_clear_flag(s_ui.pill_status, LV_OBJ_FLAG_SCROLLABLE);
+
+    s_ui.lbl_status = lv_label_create(s_ui.pill_status);
+    lv_label_set_text(s_ui.lbl_status, "BOOT");
+    lv_obj_set_style_text_font(s_ui.lbl_status, &lv_font_montserrat_14, 0);
+    lv_obj_center(s_ui.lbl_status);
+
+    s_ui.lbl_weather = lv_label_create(hdr);
+    lv_label_set_text(s_ui.lbl_weather, "-- C");
+    lv_obj_set_style_text_font(s_ui.lbl_weather, &lv_font_montserrat_16, 0);
+    lv_obj_set_pos(s_ui.lbl_weather, 282, 14);
+
+    /* 3-Tile Quick Nav Pills: [AI] [SOPHIA] [CMD] */
+    static const char *k_nav_names[3] = { "AI", "SOPHIA", "CMD" };
+    static const int k_nav_x[3] = { 496, 558, 650 };
+    static const int k_nav_w[3] = { 54, 84, 62 };
+    for (int i = 0; i < 3; i++) {
+        lv_obj_t *nb = lv_button_create(hdr);
+        lv_obj_set_pos(nb, k_nav_x[i], 8);
+        lv_obj_set_size(nb, k_nav_w[i], 30);
+        lv_obj_set_style_radius(nb, 12, 0);
+        lv_obj_set_style_border_width(nb, 1, 0);
+        lv_obj_add_event_cb(nb, nav_tile_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        lv_obj_t *nl = lv_label_create(nb);
+        lv_label_set_text(nl, k_nav_names[i]);
+        lv_obj_set_style_text_font(nl, &lv_font_montserrat_14, 0);
+        lv_obj_center(nl);
+        s_ui.nav_btns[i] = nb;
+        s_ui.nav_lbls[i] = nl;
+    }
+
+    s_ui.lbl_hw_badges = lv_label_create(hdr);
+    lv_label_set_text(s_ui.lbl_hw_badges, "PPA AFE CAM");
+    lv_obj_set_style_text_font(s_ui.lbl_hw_badges, &lv_font_montserrat_14, 0);
+    lv_obj_set_pos(s_ui.lbl_hw_badges, 728, 15);
+
+    s_ui.lbl_clock = lv_label_create(hdr);
+    lv_label_set_text(s_ui.lbl_clock, "--:--");
+    lv_obj_set_style_text_font(s_ui.lbl_clock, &lv_font_montserrat_36, 0);
+    lv_obj_set_pos(s_ui.lbl_clock, 876, 4);
+
+    /* 3-Tile Horizontal Swipeable Command Center Tileview (1024 x 540) */
+    s_ui.tileview = lv_tileview_create(scr);
+    lv_obj_set_pos(s_ui.tileview, 0, 58);
+    lv_obj_set_size(s_ui.tileview, 1024, 540);
+    lv_obj_set_style_bg_opa(s_ui.tileview, LV_OPA_COVER, 0);
+    lv_obj_set_scrollbar_mode(s_ui.tileview, LV_SCROLLBAR_MODE_OFF);
+
+    s_ui.tile_ai     = lv_tileview_add_tile(s_ui.tileview, 0, 0, LV_DIR_RIGHT);
+    s_ui.tile_center = lv_tileview_add_tile(s_ui.tileview, 1, 0, LV_DIR_HOR);
+    s_ui.tile_cmd    = lv_tileview_add_tile(s_ui.tileview, 2, 0, LV_DIR_LEFT);
+
+    build_left_ai_tile(s_ui.tile_ai);
+    build_center_sophia_tile(s_ui.tile_center);
+    build_right_cmd_tile(s_ui.tile_cmd);
+
+    /* Default to Center Sophia Tile (1, 0) */
+    lv_tileview_set_tile_by_index(s_ui.tileview, 1, 0, LV_ANIM_OFF);
+
+    /* Full-Screen Thought Modal Overlay */
     s_ui.thought_overlay = lv_obj_create(scr);
     lv_obj_set_size(s_ui.thought_overlay, 1024, 600);
     lv_obj_set_pos(s_ui.thought_overlay, 0, 0);
@@ -965,6 +1432,6 @@ void ui_sophia_init(lv_display_t *disp)
 
     apply_ui_theme(load_saved_theme_idx());
 
-    /* 25 FPS (40ms) smooth animation timer */
+    /* Smooth 30 Hz UI update & 25fps PPA frame blit timer */
     lv_timer_create(ui_anim_cb, 33, NULL);
 }

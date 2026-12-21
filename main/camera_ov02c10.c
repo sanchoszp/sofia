@@ -9,6 +9,8 @@
 #include "esp_heap_caps.h"
 #include "esp_cache.h"
 #include "driver/isp.h"
+#include "driver/isp_ae.h"
+#include "driver/isp_awb.h"
 #include "driver/jpeg_encode.h"
 #include "esp_timer.h"
 #include "ws_aikoder.h"
@@ -79,6 +81,9 @@ static i2c_master_bus_handle_t s_i2c_bus = NULL;
 static i2c_master_dev_handle_t s_sccb = NULL;
 static esp_cam_ctlr_handle_t   s_cam = NULL;
 static isp_proc_handle_t       s_isp = NULL;
+static isp_ae_ctlr_t           s_isp_ae = NULL;
+static isp_awb_ctlr_t          s_isp_awb = NULL;
+static uint16_t                s_ae_exp = 0x0400; /* OV02C10 exposure lines (0x3501/0x3502) */
 static jpeg_encoder_handle_t   s_jenc = NULL;
 static uint8_t                *s_jenc_in = NULL;
 static uint8_t                *s_jenc_out = NULL;
@@ -177,8 +182,105 @@ static void apply_isp_wb(float r, float g, float b)
 }
 
 /* Smooth Gray-World AWB (updates ISP CCM) + gentle OV02C10 Auto-Exposure */
+static void apply_ov02c10_exposure_gain(uint16_t exp_lines, uint8_t gain)
+{
+    if (!s_sccb) return;
+    if (exp_lines < 0x0040) exp_lines = 0x0040;
+    if (exp_lines > 0x0470) exp_lines = 0x0470;
+    if (gain < 0x01) gain = 0x01;
+    if (gain > 0x1F) gain = 0x1F;
+
+    if (exp_lines != s_ae_exp) {
+        s_ae_exp = exp_lines;
+        sccb_w8(0x3501, (uint8_t)((s_ae_exp >> 8) & 0xFF));
+        sccb_w8(0x3502, (uint8_t)(s_ae_exp & 0xFF));
+    }
+    if (gain != s_ae_gain) {
+        s_ae_gain = gain;
+        sccb_w8(0x3508, s_ae_gain);
+    }
+}
+
 static void update_awb_and_ae(const uint16_t *rgb565_352)
 {
+    bool hw_awb_done = false;
+    bool hw_ae_done  = false;
+
+    /* 1. Hardware ESP32-P4 ISP AWB white-patch statistics */
+    if (s_isp_awb) {
+        isp_awb_stat_result_t awb_res = { 0 };
+        if (esp_isp_awb_controller_get_oneshot_statistics(s_isp_awb, 120, &awb_res) == ESP_OK &&
+            awb_res.white_patch_num >= 64u &&
+            awb_res.sum_r > 0u && awb_res.sum_g > 0u && awb_res.sum_b > 0u) {
+            float mr = (float)awb_res.sum_r / (float)awb_res.white_patch_num;
+            float mg = (float)awb_res.sum_g / (float)awb_res.white_patch_num;
+            float mb = (float)awb_res.sum_b / (float)awb_res.white_patch_num;
+            if (mr > 8.0f && mg > 8.0f && mb > 8.0f) {
+                float gray = (mr + mg + mb) / 3.0f;
+                float nr = s_wb_r * (1.0f + 0.26f * ((gray / mr) - 1.0f));
+                float ng = s_wb_g * (1.0f + 0.26f * ((gray / mg) - 1.0f));
+                float nb = s_wb_b * (1.0f + 0.26f * ((gray / mb) - 1.0f));
+                float norm = 1.12f / ((nr + ng + nb) / 3.0f);
+                s_wb_r = clampf_cam(nr * norm, 0.65f, 2.35f);
+                s_wb_g = clampf_cam(ng * norm, 0.65f, 1.65f);
+                s_wb_b = clampf_cam(nb * norm, 0.65f, 2.35f);
+                apply_isp_wb(s_wb_r, s_wb_g, s_wb_b);
+                hw_awb_done = true;
+            }
+        }
+    }
+
+    /* 2. Hardware ESP32-P4 ISP AE 5x5 luminance grid (center-weighted) -> OV02C10 exp + gain */
+    if (s_isp_ae && s_sccb) {
+        isp_ae_result_t ae_res = { 0 };
+        if (esp_isp_ae_controller_get_oneshot_statistics(s_isp_ae, 120, &ae_res) == ESP_OK) {
+            uint64_t wsum = 0;
+            uint32_t wtot = 0;
+            for (int y = 0; y < ISP_AE_BLOCK_Y_NUM; y++) {
+                for (int x = 0; x < ISP_AE_BLOCK_X_NUM; x++) {
+                    bool is_center = (x >= 1 && x < ISP_AE_BLOCK_X_NUM - 1 &&
+                                      y >= 1 && y < ISP_AE_BLOCK_Y_NUM - 1);
+                    uint32_t w = is_center ? 3u : 1u;
+                    int lv = ae_res.luminance[x][y];
+                    if (lv < 0) lv = 0;
+                    wsum += (uint64_t)lv * w;
+                    wtot += w;
+                }
+            }
+            if (wtot > 0) {
+                uint32_t mean_y = (uint32_t)(wsum / wtot);
+                uint16_t next_exp = s_ae_exp;
+                uint8_t  next_gain = s_ae_gain;
+                /* Target indoor/desk luma ~115 (deadband 92..142 avoids flicker).
+                 * Prioritize exposure lines first (cleaner image), then analog gain in low light. */
+                if (mean_y < 92u) {
+                    if (next_exp < 0x0440) {
+                        uint16_t step = (mean_y < 50u) ? 0x0060 : 0x0028;
+                        next_exp = (next_exp + step > 0x0470) ? 0x0470 : (next_exp + step);
+                    } else if (next_gain < 0x1Au) {
+                        next_gain++;
+                    }
+                } else if (mean_y > 142u) {
+                    if (next_gain > 0x04u) {
+                        next_gain--;
+                    } else if (next_exp > 0x0060) {
+                        uint16_t step = (mean_y > 195u) ? 0x0060 : 0x0028;
+                        next_exp = (next_exp > 0x0040 + step) ? (next_exp - step) : 0x0040;
+                    } else if (next_gain > 0x01u) {
+                        next_gain--;
+                    }
+                }
+                apply_ov02c10_exposure_gain(next_exp, next_gain);
+                hw_ae_done = true;
+            }
+        }
+    }
+
+    if (hw_awb_done && hw_ae_done) {
+        return;
+    }
+
+    /* Fallback software Gray-World AWB / preview AE when HW white patches are sparse */
     uint64_t sum_r = 0, sum_g = 0, sum_b = 0;
     uint32_t cnt = 0;
     uint64_t sum_y = 0;
@@ -194,7 +296,6 @@ static void update_awb_and_ae(const uint16_t *rgb565_352)
             uint32_t luma = (r * 77u + g * 150u + b * 29u) >> 8;
             sum_y += luma;
             y_cnt++;
-            /* Exclude crushed blacks & clipped highlights from WB stats */
             if (luma >= 20u && r < 245u && g < 245u && b < 245u) {
                 sum_r += r;
                 sum_g += g;
@@ -204,17 +305,15 @@ static void update_awb_and_ae(const uint16_t *rgb565_352)
         }
     }
 
-    if (cnt >= 200u) {
+    if (!hw_awb_done && cnt >= 200u) {
         float mr = (float)sum_r / (float)cnt;
         float mg = (float)sum_g / (float)cnt;
         float mb = (float)sum_b / (float)cnt;
         if (mr > 6.0f && mg > 6.0f && mb > 6.0f) {
             float gray = (mr + mg + mb) / 3.0f;
-            /* Damped multiplicative update toward neutral gray */
             float nr = s_wb_r * (1.0f + 0.22f * ((gray / mr) - 1.0f));
             float ng = s_wb_g * (1.0f + 0.22f * ((gray / mg) - 1.0f));
             float nb = s_wb_b * (1.0f + 0.22f * ((gray / mb) - 1.0f));
-            /* Keep average gain ~1.12 so brightness stays steady */
             float norm = 1.12f / ((nr + ng + nb) / 3.0f);
             s_wb_r = clampf_cam(nr * norm, 0.65f, 2.25f);
             s_wb_g = clampf_cam(ng * norm, 0.65f, 1.65f);
@@ -223,18 +322,15 @@ static void update_awb_and_ae(const uint16_t *rgb565_352)
         }
     }
 
-    if (y_cnt > 0 && s_sccb) {
+    if (!hw_ae_done && y_cnt > 0 && s_sccb) {
         uint32_t mean_y = (uint32_t)(sum_y / y_cnt);
         uint8_t next_gain = s_ae_gain;
-        if (mean_y < 68u && s_ae_gain < 0x0Fu) {
+        if (mean_y < 68u && s_ae_gain < 0x14u) {
             next_gain = s_ae_gain + 1u;
         } else if (mean_y > 188u && s_ae_gain > 0x02u) {
             next_gain = s_ae_gain - 1u;
         }
-        if (next_gain != s_ae_gain) {
-            s_ae_gain = next_gain;
-            sccb_w8(0x3508, s_ae_gain);
-        }
+        apply_ov02c10_exposure_gain(s_ae_exp, next_gain);
     }
 }
 
@@ -255,6 +351,16 @@ static void cam_stream_cleanup(void)
     }
     if (s_jenc_in)  { free(s_jenc_in);  s_jenc_in = NULL;  s_jenc_in_cap = 0; }
     if (s_jenc_out) { free(s_jenc_out); s_jenc_out = NULL; s_jenc_out_cap = 0; }
+    if (s_isp_ae) {
+        esp_isp_ae_controller_disable(s_isp_ae);
+        esp_isp_del_ae_controller(s_isp_ae);
+        s_isp_ae = NULL;
+    }
+    if (s_isp_awb) {
+        esp_isp_awb_controller_disable(s_isp_awb);
+        esp_isp_del_awb_controller(s_isp_awb);
+        s_isp_awb = NULL;
+    }
     if (s_isp) {
         esp_isp_ccm_disable(s_isp);
         esp_isp_disable(s_isp);
@@ -475,6 +581,45 @@ static bool cam_stream_start(void)
     if (esp_isp_color_configure(s_isp, &col) == ESP_OK) {
         esp_isp_color_enable(s_isp);
     }
+
+    /* Hardware ISP AE & AWB controllers (ESP32-P4 silicon statistics) */
+    s_ae_exp = 0x0470;
+    esp_isp_ae_config_t ae_cfg = {
+        .sample_point = ISP_AE_SAMPLE_POINT_0,
+        .window = {
+            .top_left  = { .x = 192, .y = 108 },
+            .btm_right = { .x = OV_CAM_W - 192, .y = OV_CAM_H - 108 },
+        },
+        .intr_priority = 0,
+    };
+    if (esp_isp_new_ae_controller(s_isp, &ae_cfg, &s_isp_ae) == ESP_OK) {
+        if (esp_isp_ae_controller_enable(s_isp_ae) != ESP_OK) {
+            esp_isp_del_ae_controller(s_isp_ae);
+            s_isp_ae = NULL;
+        }
+    }
+
+    esp_isp_awb_config_t awb_cfg = {
+        .sample_point = ISP_AWB_SAMPLE_POINT_1,
+        .window = {
+            .top_left  = { .x = 192, .y = 108 },
+            .btm_right = { .x = OV_CAM_W - 192, .y = OV_CAM_H - 108 },
+        },
+        .white_patch = {
+            .luminance        = { .min = 16, .max = 220 * 3 },
+            .red_green_ratio  = { .min = 0.0f, .max = 3.999f },
+            .blue_green_ratio = { .min = 0.0f, .max = 3.999f },
+        },
+        .intr_priority = 0,
+    };
+    if (esp_isp_new_awb_controller(s_isp, &awb_cfg, &s_isp_awb) == ESP_OK) {
+        if (esp_isp_awb_controller_enable(s_isp_awb) != ESP_OK) {
+            esp_isp_del_awb_controller(s_isp_awb);
+            s_isp_awb = NULL;
+        }
+    }
+    ESP_LOGI(TAG, "ISP HW 3A ready: AE=%s AWB=%s",
+             s_isp_ae ? "HW" : "SW", s_isp_awb ? "HW" : "SW");
 
     /* Init ESP32-P4 HW JPEG encoder for 1fps Hub Vision streaming */
     jpeg_encode_engine_cfg_t jcfg = {

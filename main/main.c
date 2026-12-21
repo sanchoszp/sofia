@@ -23,7 +23,7 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(ret);
 
-    ESP_LOGI(TAG, "Starting Sophia P4-V3 r25 (WakeWord Sophia + Clean I2S Audio + Wi-Fi OTA + 25fps Anim)");
+    ESP_LOGI(TAG, "Starting Sophia P4-V3 r26 (PPA 448x448 + 3-Tile Command Center + Full ESP-SR AFE + ISP HW AE/AWB + Wi-Fi MJPEG Push)");
 
     /* 1. Mount microSD first so /sdcard/config.json overrides Wi-Fi, Hub, volume & skins */
     sd_storage_init();
@@ -56,7 +56,7 @@ void app_main(void)
     /* 7. Confirm OTA slot valid now that display, audio, SD & network all initialized cleanly */
     ota_updater_confirm_boot();
 
-    ESP_LOGI(TAG, "Sophia P4-V3 r25 ready (SD=%s, clips=%d, skins=%d, cam=%s)",
+    ESP_LOGI(TAG, "Sophia P4-V3 r26 ready (SD=%s, clips=%d, skins=%d, cam=%s)",
              sd_storage_is_mounted() ? "OK" : "NONE",
              anim_player_clip_count(),
              sd_storage_skin_count(),

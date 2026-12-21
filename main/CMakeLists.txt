@@ -20,11 +20,13 @@ idf_component_register(
         esp_event
         esp_netif
         esp_http_client
+        esp_http_server
         esp_websocket_client
         fatfs
         sdmmc
         esp_hw_support
         esp_driver_jpeg
+        esp_driver_ppa
         esp_driver_cam
         esp_driver_isp
         esp_driver_i2s

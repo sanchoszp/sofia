@@ -29,6 +29,14 @@ static bool s_ready = false;
 static bool s_mic_ok = false;
 static volatile bool s_playing = false;
 static volatile int s_out_level = 0;
+static volatile int s_mic_level = 0;
+
+/* 16 kHz playback reference ring buffer for ESP-SR AFE AEC (1.024s = 16384 samples) */
+#define REF_RING_SAMPLES 16384
+#define REF_RING_MASK    (REF_RING_SAMPLES - 1)
+static int16_t *s_ref_ring = NULL;
+static volatile uint32_t s_ref_wr = 0;
+static volatile uint32_t s_ref_rd = 0;
 
 static i2s_chan_handle_t s_tx_chan = NULL;
 static i2s_chan_handle_t s_rx_chan = NULL;
@@ -222,6 +230,27 @@ static size_t ring_available(void)
     return avail;
 }
 
+static void push_aec_ref_from_stereo24k(const int16_t *stereo24k, size_t frames_24k)
+{
+    if (!s_ref_ring) return;
+    uint32_t wr = s_ref_wr;
+    for (size_t i = 0; i + 2 < frames_24k; i += 3) {
+        int16_t x0 = stereo24k[2 * i];
+        int16_t x1 = stereo24k[2 * (i + 1)];
+        int16_t x2 = stereo24k[2 * (i + 2)];
+        s_ref_ring[wr & REF_RING_MASK] = x0;
+        wr++;
+        s_ref_ring[wr & REF_RING_MASK] = (int16_t)(((int32_t)x1 + (int32_t)x2) >> 1);
+        wr++;
+    }
+    s_ref_wr = wr;
+    /* Keep latency bounded (< 250ms = 4000 samples) if reader is paused */
+    uint32_t avail = s_ref_wr - s_ref_rd;
+    if (avail > 4000u) {
+        s_ref_rd = s_ref_wr - 480u;
+    }
+}
+
 static void audio_play_task(void *arg)
 {
     (void)arg;
@@ -339,6 +368,7 @@ static void audio_play_task(void *arg)
                 need_fade_in = true;
             }
 
+            push_aec_ref_from_stereo24k(stereo, PLAY_CHUNK_SAMPLES);
             size_t written = 0;
             i2s_channel_write(s_tx_chan, stereo, PLAY_CHUNK_SAMPLES * 4, &written, pdMS_TO_TICKS(100));
         } else {
@@ -359,6 +389,7 @@ static void audio_play_task(void *arg)
             }
             need_fade_in = true;
 
+            push_aec_ref_from_stereo24k(stereo, PLAY_CHUNK_SAMPLES);
             size_t written = 0;
             i2s_channel_write(s_tx_chan, stereo, PLAY_CHUNK_SAMPLES * 4, &written, pdMS_TO_TICKS(100));
 
@@ -413,7 +444,38 @@ size_t audio_es8311_read_mic16k(int16_t *out_16k, size_t max_samples)
         out_16k[out_n++] = (int16_t)o0;
         out_16k[out_n++] = (int16_t)o1;
     }
+    if (out_n > 0) {
+        int64_t acc = 0;
+        for (size_t i = 0; i < out_n; i++) {
+            int32_t v = out_16k[i];
+            acc += (v < 0) ? -v : v;
+        }
+        int lvl = (int)((acc / (int64_t)out_n) / 140);
+        s_mic_level = (lvl > 100) ? 100 : lvl;
+    }
     return out_n;
+}
+
+size_t audio_es8311_read_mic_ref_16k(int16_t *out_mr, size_t max_frames)
+{
+    if (!out_mr || max_frames < 480) return 0;
+    static int16_t s_mic_tmp[512];
+    size_t n = audio_es8311_read_mic16k(s_mic_tmp, (max_frames < 512) ? max_frames : 512);
+    if (n == 0) return 0;
+
+    uint32_t rd = s_ref_rd;
+    uint32_t wr = s_ref_wr;
+    for (size_t i = 0; i < n; i++) {
+        int16_t ref_s = 0;
+        if (s_ref_ring && rd != wr) {
+            ref_s = s_ref_ring[rd & REF_RING_MASK];
+            rd++;
+        }
+        out_mr[2 * i]     = s_mic_tmp[i]; /* M channel: onboard MIC1 */
+        out_mr[2 * i + 1] = ref_s;        /* R channel: speaker playback reference */
+    }
+    s_ref_rd = rd;
+    return n;
 }
 
 esp_err_t audio_es8311_init(i2c_master_bus_handle_t i2c_bus)
@@ -488,6 +550,8 @@ esp_err_t audio_es8311_init(i2c_master_bus_handle_t i2c_bus)
 
     s_ring = (int16_t *)heap_caps_malloc(PCM_RING_SAMPLES * sizeof(int16_t),
                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_ref_ring = (int16_t *)heap_caps_calloc(REF_RING_SAMPLES, sizeof(int16_t),
+                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_ring_mux = xSemaphoreCreateMutex();
     if (!s_ring || !s_ring_mux) return ESP_ERR_NO_MEM;
 
@@ -502,4 +566,5 @@ esp_err_t audio_es8311_init(i2c_master_bus_handle_t i2c_bus)
 bool audio_es8311_is_ready(void)   { return s_ready; }
 bool audio_es8311_mic_ready(void)  { return s_mic_ok; }
 bool audio_es8311_is_playing(void) { return s_playing; }
-int  audio_es8311_get_level(void)  { return s_out_level; }
+int  audio_es8311_get_level(void)     { return s_out_level; }
+int  audio_es8311_get_mic_level(void) { return s_mic_level; }

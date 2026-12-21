@@ -15,6 +15,7 @@
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
 #include "driver/jpeg_decode.h"
+#include "driver/ppa.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -34,10 +35,15 @@ static anim_clip_entry_t s_clips[MAX_ANIM_CLIPS];
 static int s_clip_count = 0;
 
 static jpeg_decoder_handle_t s_jdec = NULL;
+static ppa_client_handle_t   s_ppa  = NULL;
 static uint8_t *s_in_buf = NULL;
 static size_t   s_in_cap = 0;
 static uint8_t *s_out_buf[2] = { NULL, NULL };
 static size_t   s_out_cap = 0;
+static uint8_t *s_ppa_buf[2] = { NULL, NULL };
+static size_t   s_ppa_cap = 0;
+static volatile bool s_ppa_active = false;
+static volatile bool s_rescan_requested = false;
 static uint8_t *s_rd_buf = NULL;
 
 static lv_image_dsc_t s_dsc[2];
@@ -282,6 +288,52 @@ static bool decode_jpeg_to_slot(int slot, const uint8_t *jpg, size_t jpg_len)
         return false;
     }
 
+    /* Hardware 2D PPA SRM upscale: 352x352 -> 448x448 RGB565 at 0% CPU overhead */
+    if (s_ppa && s_ppa_buf[slot]) {
+        ppa_srm_oper_config_t srm = {
+            .in = {
+                .buffer         = s_out_buf[slot],
+                .pic_w          = (uint32_t)pitch,
+                .pic_h          = (uint32_t)rows,
+                .block_w        = (uint32_t)w,
+                .block_h        = (uint32_t)h,
+                .block_offset_x = 0,
+                .block_offset_y = 0,
+                .srm_cm         = PPA_SRM_COLOR_MODE_RGB565,
+            },
+            .out = {
+                .buffer         = s_ppa_buf[slot],
+                .buffer_size    = (uint32_t)s_ppa_cap,
+                .pic_w          = ANIM_PPA_W,
+                .pic_h          = ANIM_PPA_H,
+                .block_offset_x = 0,
+                .block_offset_y = 0,
+                .srm_cm         = PPA_SRM_COLOR_MODE_RGB565,
+            },
+            .rotation_angle = PPA_SRM_ROTATION_ANGLE_0,
+            .scale_x        = (float)ANIM_PPA_W / (float)w,
+            .scale_y        = (float)ANIM_PPA_H / (float)h,
+            .mirror_x       = false,
+            .mirror_y       = false,
+            .rgb_swap       = false,
+            .byte_swap      = false,
+            .mode           = PPA_TRANS_MODE_BLOCKING,
+        };
+        if (ppa_do_scale_rotate_mirror(s_ppa, &srm) == ESP_OK) {
+            memset(&s_dsc[slot], 0, sizeof(s_dsc[slot]));
+            s_dsc[slot].header.magic  = LV_IMAGE_HEADER_MAGIC;
+            s_dsc[slot].header.cf     = LV_COLOR_FORMAT_RGB565;
+            s_dsc[slot].header.w      = ANIM_PPA_W;
+            s_dsc[slot].header.h      = ANIM_PPA_H;
+            s_dsc[slot].header.stride = ANIM_PPA_W * 2;
+            s_dsc[slot].data_size     = ANIM_PPA_BYTES;
+            s_dsc[slot].data          = s_ppa_buf[slot];
+            s_ppa_active = true;
+            return true;
+        }
+    }
+
+    s_ppa_active = false;
     memset(&s_dsc[slot], 0, sizeof(s_dsc[slot]));
     s_dsc[slot].header.magic  = LV_IMAGE_HEADER_MAGIC;
     s_dsc[slot].header.cf     = LV_COLOR_FORMAT_RGB565;
@@ -319,6 +371,17 @@ static void anim_player_task(void *arg)
         if (camera_ov02c10_is_watching()) {
             vTaskDelay(pdMS_TO_TICKS(80));
             continue;
+        }
+
+        if (s_rescan_requested) {
+            s_rescan_requested = false;
+            if (fp) {
+                fclose(fp);
+                fp = NULL;
+                cur_clip_idx = -1;
+            }
+            scan_anim_directory();
+            ESP_LOGI(TAG, "Rescanned /sdcard/anim/ -> %d clips", s_clip_count);
         }
 
         if (s_clip_count == 0) {
@@ -465,9 +528,34 @@ esp_err_t anim_player_start(void)
         return ESP_ERR_NO_MEM;
     }
 
+    /* Init ESP32-P4 Hardware PPA SRM client for zero-CPU 352x352 -> 448x448 scaling */
+    ppa_client_config_t ppa_cfg = {
+        .oper_type             = PPA_OPERATION_SRM,
+        .max_pending_trans_num = 1,
+        .data_burst_length     = PPA_DATA_BURST_LENGTH_128,
+    };
+    if (ppa_register_client(&ppa_cfg, &s_ppa) == ESP_OK) {
+        size_t aligned_sz = (ANIM_PPA_BYTES + 127u) & ~((size_t)127u);
+        s_ppa_buf[0] = (uint8_t *)heap_caps_aligned_alloc(128, aligned_sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+        s_ppa_buf[1] = (uint8_t *)heap_caps_aligned_alloc(128, aligned_sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+        if (s_ppa_buf[0] && s_ppa_buf[1]) {
+            s_ppa_cap = aligned_sz;
+            ESP_LOGI(TAG, "HW PPA SRM scaler ready (352x352 -> %dx%d, %u B x2)",
+                     ANIM_PPA_W, ANIM_PPA_H, (unsigned)s_ppa_cap);
+        } else {
+            ESP_LOGW(TAG, "PPA PSRAM buffer alloc failed — falling back to 352x352");
+            if (s_ppa_buf[0]) { heap_caps_free(s_ppa_buf[0]); s_ppa_buf[0] = NULL; }
+            if (s_ppa_buf[1]) { heap_caps_free(s_ppa_buf[1]); s_ppa_buf[1] = NULL; }
+            ppa_unregister_client(s_ppa);
+            s_ppa = NULL;
+        }
+    } else {
+        ESP_LOGW(TAG, "HW PPA SRM client unavailable — falling back to 352x352");
+    }
+
     xTaskCreatePinnedToCore(anim_player_task, "sophia_anim", 6144, NULL, 4, NULL, 0);
-    ESP_LOGI(TAG, "HW-JPEG 25fps MJPEG rotation player ready (%d clips, out=%u B x2)",
-             s_clip_count, (unsigned)s_out_cap);
+    ESP_LOGI(TAG, "HW-JPEG+PPA 25fps MJPEG rotation player ready (%d clips, ppa=%s)",
+             s_clip_count, s_ppa ? "448x448" : "OFF");
     return ESP_OK;
 }
 
@@ -485,6 +573,16 @@ void anim_player_set_state(const char *state_name, uint8_t dj_beat, uint8_t dj_e
 void anim_player_next_clip(void)
 {
     s_skip_requested = true;
+}
+
+void anim_player_rescan(void)
+{
+    s_rescan_requested = true;
+}
+
+bool anim_player_ppa_active(void)
+{
+    return s_ppa_active && s_has_frame && !s_paused;
 }
 
 void anim_player_set_paused(bool paused)
