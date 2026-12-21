@@ -324,8 +324,8 @@ static bool decode_jpeg_to_slot(int slot, const uint8_t *jpg, size_t jpg_len)
             memset(&s_dsc[slot], 0, sizeof(s_dsc[slot]));
             s_dsc[slot].header.magic  = LV_IMAGE_HEADER_MAGIC;
             s_dsc[slot].header.cf     = LV_COLOR_FORMAT_RGB565;
-            s_dsc[slot].header.w      = ANIM_PPA_W;
-            s_dsc[slot].header.h      = ANIM_PPA_H;
+            s_dsc[slot].header.w      = ANIM_PPA_W - 4;
+            s_dsc[slot].header.h      = ANIM_PPA_H - 4;
             s_dsc[slot].header.stride = ANIM_PPA_W * 2;
             s_dsc[slot].data_size     = ANIM_PPA_BYTES;
             s_dsc[slot].data          = s_ppa_buf[slot];

@@ -479,7 +479,7 @@ static lv_obj_t *make_action_btn(lv_obj_t *parent, int x, int y, int w, int h,
 
     lv_obj_t *lbl = lv_label_create(btn);
     lv_label_set_text(lbl, title);
-    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_font(lbl, &sophia_font_ru16, 0);
     lv_obj_center(lbl);
     if (out_lbl) *out_lbl = lbl;
     return btn;
@@ -933,14 +933,14 @@ static void build_left_ai_tile(lv_obj_t *parent)
     lv_obj_set_style_pad_all(hdr, 10, 0);
 
     lv_obj_t *lbl = lv_label_create(hdr);
-    lv_label_set_text(lbl, "ONEPLUS ACE 2 PRO  //  AI SERVER (:8770)");
-    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_20, 0);
+    lv_label_set_text(lbl, "ONEPLUS ACE 2 PRO  //  СЕРВЕР ИИ (:8770)");
+    lv_obj_set_style_text_font(lbl, &sophia_font_ru16, 0);
     lv_obj_set_style_text_color(lbl, COL_CYAN, 0);
     lv_obj_set_pos(lbl, 6, 6);
 
     s_ui.lbl_ace_status = lv_label_create(hdr);
     lv_label_set_text(s_ui.lbl_ace_status, "WAITING");
-    lv_obj_set_style_text_font(s_ui.lbl_ace_status, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_font(s_ui.lbl_ace_status, &sophia_font_ru16, 0);
     lv_obj_set_style_text_color(s_ui.lbl_ace_status, COL_AMBER, 0);
     lv_obj_set_pos(s_ui.lbl_ace_status, 520, 6);
 
@@ -1056,8 +1056,8 @@ static void build_center_sophia_tile(lv_obj_t *parent)
 
     /* Zero-mask direct RGB565 blit container (456 x 456 = 4px border around exact 448x448 PPA frame) */
     s_ui.portrait_frame = lv_obj_create(left);
-    lv_obj_set_size(s_ui.portrait_frame, 446, 446);
-    lv_obj_set_pos(s_ui.portrait_frame, 7, 4);
+    lv_obj_set_size(s_ui.portrait_frame, 442, 442);
+    lv_obj_set_pos(s_ui.portrait_frame, 9, 6);
     lv_obj_set_style_bg_color(s_ui.portrait_frame, lv_color_hex(0x050812), 0);
     lv_obj_set_style_bg_opa(s_ui.portrait_frame, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(s_ui.portrait_frame, 0, 0);
@@ -1366,8 +1366,8 @@ void ui_sophia_init(lv_display_t *disp)
     lv_obj_set_style_radius(btn_close, 10, 0);
     lv_obj_add_event_cb(btn_close, thought_close_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_t *lbl_c = lv_label_create(btn_close);
-    lv_label_set_text(lbl_c, "CLOSE");
-    lv_obj_set_style_text_font(lbl_c, &lv_font_montserrat_16, 0);
+    lv_label_set_text(lbl_c, "ЗАКРЫТЬ");
+    lv_obj_set_style_text_font(lbl_c, &sophia_font_ru16, 0);
     lv_obj_set_style_text_color(lbl_c, lv_color_hex(0x090D18), 0);
     lv_obj_center(lbl_c);
 

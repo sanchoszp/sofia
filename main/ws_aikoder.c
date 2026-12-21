@@ -92,9 +92,9 @@ static void ws_send_bin_safe(const uint8_t *buf, int len)
 {
     if (!s_ws || !s_ws_connected || !s_ws_tx_mux || !buf || len <= 0) return;
     if (!esp_websocket_client_is_connected(s_ws)) return;
-    if (xSemaphoreTake(s_ws_tx_mux, pdMS_TO_TICKS(60)) == pdTRUE) {
+    if (xSemaphoreTake(s_ws_tx_mux, pdMS_TO_TICKS(500)) == pdTRUE) {
         if (s_ws_connected && esp_websocket_client_is_connected(s_ws)) {
-            esp_websocket_client_send_bin(s_ws, (const char *)buf, len, pdMS_TO_TICKS(80));
+            esp_websocket_client_send_bin(s_ws, (const char *)buf, len, pdMS_TO_TICKS(2000));
         }
         xSemaphoreGive(s_ws_tx_mux);
     }
@@ -432,23 +432,6 @@ static void ws_mic_task(void *arg)
             }
 
             if (s_ws_connected && net_hub_is_listening()) {
-                /* Prepend VAD speech-onset cache if present */
-                if (res->vad_cache && res->vad_cache_size > 0) {
-                    size_t cache_samples = (size_t)res->vad_cache_size / 2;
-                    size_t off = 0;
-                    while (off < cache_samples) {
-                        size_t take = cache_samples - off;
-                        if (batch_samples + take > 960) take = 960 - batch_samples;
-                        memcpy(s_tx_batch + 1 + batch_samples * 2, res->vad_cache + off, take * 2);
-                        batch_samples += take;
-                        off += take;
-                        if (batch_samples >= 960) {
-                            ws_send_bin_safe(s_tx_batch, (int)(1 + batch_samples * 2));
-                            batch_samples = 0;
-                        }
-                    }
-                }
-
                 /* Stream AEC+NS-cleaned PCM samples */
                 if (res->data && res->data_size > 0) {
                     size_t n_samp = (size_t)res->data_size / 2;
