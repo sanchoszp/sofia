@@ -107,7 +107,7 @@ static void send_hello_packet(void)
     cJSON *root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "type", "hello");
     cJSON_AddStringToObject(root, "device", "Sophia-P4-V3");
-    cJSON_AddStringToObject(root, "fw", "r27");
+    cJSON_AddStringToObject(root, "fw", "r28");
     cJSON_AddBoolToObject(root, "ota", true);
     cJSON_AddBoolToObject(root, "wakeword", s_wakeword_ready);
     cJSON_AddBoolToObject(root, "afe", s_afe_ready);
@@ -569,7 +569,7 @@ static void ws_supervisor_task(void *arg)
         .keep_alive_idle         = 15,
         .keep_alive_interval     = 5,
         .keep_alive_count        = 3,
-        .buffer_size             = 4096,
+        .buffer_size             = 8192,
         .task_stack              = 8192,
         .task_prio               = 6,
     };

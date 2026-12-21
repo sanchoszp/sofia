@@ -882,7 +882,7 @@ static void ui_anim_cb(lv_timer_t *t)
 
     char diag[384];
     snprintf(diag, sizeof(diag),
-             "Прошивка: Sophia P4-V3 r27\n"
+             "Прошивка: Sophia P4-V3 r28\n"
              "PPA 2D-ускоритель: %s (440x440)\n"
              "Аудио ESP-SR: %s\n"
              "Камера ISP: OV02C10 AE+AWB\n"
