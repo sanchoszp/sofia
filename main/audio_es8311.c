@@ -435,8 +435,8 @@ size_t audio_es8311_read_mic16k(int16_t *out_16k, size_t max_samples)
         float y2 = x2 - s_dc_prev_x + 0.995f * s_dc_prev_y;
         s_dc_prev_x = x2; s_dc_prev_y = y2;
 
-        float o0 = y0 * 3.5f;
-        float o1 = 0.5f * (y1 + y2) * 3.5f;
+        float o0 = y0 * 1.6f;
+        float o1 = 0.5f * (y1 + y2) * 1.6f;
 
         if (o0 > 32767.0f) o0 = 32767.0f; else if (o0 < -32768.0f) o0 = -32768.0f;
         if (o1 > 32767.0f) o1 = 32767.0f; else if (o1 < -32768.0f) o1 = -32768.0f;

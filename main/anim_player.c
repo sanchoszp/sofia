@@ -356,6 +356,7 @@ static void anim_player_task(void *arg)
     int64_t clip_started_ms = 0;
     int64_t clip_hold_ms = 18000;
     size_t rd_len = 0, rd_pos = 0;
+    int fail_streak = 0;
 
     while (1) {
         if (s_paused || !sd_storage_is_mounted()) {
@@ -471,13 +472,33 @@ static void anim_player_task(void *arg)
             }
         }
 
+        bool decoded_ok = false;
         if (jlen > 0) {
             int back = 1 - s_front_idx;
             if (decode_jpeg_to_slot(back, s_in_buf, jlen)) {
                 s_front_idx = back;
                 s_frame_seq++;
                 s_has_frame = true;
+                decoded_ok = true;
+                fail_streak = 0;
             }
+        }
+        if (!decoded_ok) {
+            fail_streak++;
+            if (fail_streak >= 8) {
+                ESP_LOGW(TAG, "Anim stall on '%s' (jlen=%u, ferror=%d) — reopening/rotating",
+                         s_cur_clip_name, (unsigned)jlen, fp ? ferror(fp) : -1);
+                if (fp) {
+                    fclose(fp);
+                    fp = NULL;
+                }
+                rd_len = 0;
+                rd_pos = 0;
+                fail_streak = 0;
+                s_skip_requested = true;
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
         }
 
         /* Target 25 fps (40 ms/frame), speeding up slightly to ~30 fps on strong dance beat */

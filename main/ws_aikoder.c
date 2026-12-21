@@ -107,7 +107,7 @@ static void send_hello_packet(void)
     cJSON *root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "type", "hello");
     cJSON_AddStringToObject(root, "device", "Sophia-P4-V3");
-    cJSON_AddStringToObject(root, "fw", "r28");
+    cJSON_AddStringToObject(root, "fw", "r30");
     cJSON_AddBoolToObject(root, "ota", true);
     cJSON_AddBoolToObject(root, "wakeword", s_wakeword_ready);
     cJSON_AddBoolToObject(root, "afe", s_afe_ready);
@@ -311,9 +311,12 @@ static void afe_feed_task(void *arg)
 
     size_t acc_frames = 0;
     while (1) {
-        if (!audio_es8311_mic_ready() || ota_updater_is_active()) {
+        /* Yield I2S RX completely to ws_mic_task during active listening (direct real-time 16kHz PCM)
+         * and pause during speaker playback to prevent echo clipping & free Core 1. */
+        if (!audio_es8311_mic_ready() || ota_updater_is_active() ||
+            net_hub_is_listening() || audio_es8311_is_playing()) {
             acc_frames = 0;
-            vTaskDelay(pdMS_TO_TICKS(50));
+            vTaskDelay(pdMS_TO_TICKS(25));
             continue;
         }
         if (acc_frames + 480 <= acc_cap) {
@@ -358,11 +361,8 @@ static void ws_mic_task(void *arg)
             afe_config_t *afe_cfg = afe_config_init("MR", models, AFE_TYPE_SR, AFE_MODE_LOW_COST);
             if (afe_cfg) {
                 afe_cfg->aec_init          = true;
-                afe_cfg->se_init           = true;
-                afe_cfg->vad_init          = true;
-                afe_cfg->vad_mode          = VAD_MODE_2;
-                afe_cfg->vad_min_speech_ms = 128;
-                afe_cfg->vad_min_noise_ms  = 600;
+                afe_cfg->se_init           = false;
+                afe_cfg->vad_init          = false;
                 afe_cfg->wakenet_init      = true;
                 afe_cfg->wakenet_mode      = DET_MODE_90;
                 afe_cfg->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
@@ -404,52 +404,57 @@ static void ws_mic_task(void *arg)
                 continue;
             }
 
-            afe_fetch_result_t *res = s_afe_iface->fetch_with_delay(s_afe_data, pdMS_TO_TICKS(100));
+            /* Active voice listening: stream clean real-time 16 kHz PCM directly from ES8311
+             * (exact 16.67 chunks/sec = 60ms/chunk, zero AFE throttling or dropped frames!) */
+            if (s_ws_connected && net_hub_is_listening()) {
+                if (audio_es8311_is_playing()) {
+                    batch_samples = 0;
+                    vTaskDelay(pdMS_TO_TICKS(20));
+                    continue;
+                }
+                size_t n = audio_es8311_read_mic16k(
+                    (int16_t *)(s_tx_batch + 1 + batch_samples * 2), 480);
+                if (n > 0) {
+                    batch_samples += n;
+                    if (batch_samples >= 960) {
+                        ws_send_bin_safe(s_tx_batch, (int)(1 + batch_samples * 2));
+                        batch_samples = 0;
+                    }
+                } else {
+                    vTaskDelay(pdMS_TO_TICKS(5));
+                }
+                continue;
+            }
+
+            batch_samples = 0;
+            if (audio_es8311_is_playing()) {
+                vTaskDelay(pdMS_TO_TICKS(30));
+                continue;
+            }
+
+            afe_fetch_result_t *res = s_afe_iface->fetch_with_delay(s_afe_data, pdMS_TO_TICKS(80));
             if (!res || res->ret_value == ESP_FAIL) {
                 vTaskDelay(pdMS_TO_TICKS(10));
                 continue;
             }
 
-            /* Wake Word ("Sophia") with Barge-In: works even while Sophia is speaking! */
+            /* Standby Wake Word ("Sophia") detection via ESP-SR WakeNet9 */
             if (res->wakeup_state == WAKENET_DETECTED && s_ws_connected && !net_hub_is_listening()) {
                 int64_t now_ms = esp_timer_get_time() / 1000;
                 if (now_ms - last_wake_ms > 1800) {
                     last_wake_ms = now_ms;
-                    ESP_LOGI(TAG, "AFE WakeWord 'Sophia' detected (barge-in=%d)!",
-                             audio_es8311_is_playing() ? 1 : 0);
+                    ESP_LOGI(TAG, "AFE WakeWord 'Sophia' detected!");
                     audio_es8311_clear_playback();
                     batch_samples = 0;
                     if (!net_hub_is_voice_active()) {
                         ws_aikoder_toggle_talk();
                     } else {
-                        /* Interrupt active speaking -> immediately switch to listening */
                         net_hub_set_voice_state("listening");
                         audio_es8311_play(SOPHIA_SFX_WAKE);
                         const char *msg = "{\"type\":\"session_start\"}";
                         ws_send_text_safe(msg, (int)strlen(msg));
                     }
                 }
-            }
-
-            if (s_ws_connected && net_hub_is_listening()) {
-                /* Stream AEC+NS-cleaned PCM samples */
-                if (res->data && res->data_size > 0) {
-                    size_t n_samp = (size_t)res->data_size / 2;
-                    size_t off = 0;
-                    while (off < n_samp) {
-                        size_t take = n_samp - off;
-                        if (batch_samples + take > 960) take = 960 - batch_samples;
-                        memcpy(s_tx_batch + 1 + batch_samples * 2, res->data + off, take * 2);
-                        batch_samples += take;
-                        off += take;
-                        if (batch_samples >= 960) {
-                            ws_send_bin_safe(s_tx_batch, (int)(1 + batch_samples * 2));
-                            batch_samples = 0;
-                        }
-                    }
-                }
-            } else {
-                batch_samples = 0;
             }
         }
     }
@@ -593,7 +598,7 @@ esp_err_t ws_aikoder_start(void)
     if (!s_ws_tx_mux) return ESP_ERR_NO_MEM;
 
     xTaskCreatePinnedToCore(ws_supervisor_task, "ws_sup", 8192,  NULL, 4, NULL, 0);
-    xTaskCreatePinnedToCore(ws_mic_task,        "ws_mic", 16384, NULL, 4, NULL, 1);
+    xTaskCreatePinnedToCore(ws_mic_task,        "ws_mic", 16384, NULL, 5, NULL, 1);
     return ESP_OK;
 }
 

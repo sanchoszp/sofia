@@ -590,7 +590,7 @@ static void ui_anim_cb(lv_timer_t *t)
             clip = "listening";
         } else if (now_ms < s_ui.coffee_anim_until_ms || strstr(st.routine, "coffee")) {
             clip = "coffee";
-        } else if (petted || st.oxytocin >= 85 ||
+        } else if (petted ||
                    strstr(st.routine, "cozy") || strstr(st.routine, "rest") ||
                    strstr(st.routine, "sleep") || strstr(st.routine, "bath")) {
             clip = "cozy";
@@ -882,7 +882,7 @@ static void ui_anim_cb(lv_timer_t *t)
 
     char diag[384];
     snprintf(diag, sizeof(diag),
-             "Прошивка: Sophia P4-V3 r28\n"
+             "Прошивка: Sophia P4-V3 r30\n"
              "PPA 2D-ускоритель: %s (440x440)\n"
              "Аудио ESP-SR: %s\n"
              "Камера ISP: OV02C10 AE+AWB\n"
